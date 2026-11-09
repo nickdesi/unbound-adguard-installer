@@ -282,6 +282,20 @@ test_performance_defaults() {
     else
         fail "Benchmark CLI option missing"
     fi
+
+    if grep -q -- 'update_adguard_daemon' "$script" && grep -q -- '--update-adguard' "$script"; then
+        pass "AdGuard Home self-update integration present"
+    else
+        fail "AdGuard Home self-update integration missing"
+    fi
+
+    local setup_script
+    setup_script="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/setup.sh"
+    if ! grep -qE 'exec (sudo )?bash \./install_unbound_interactive\.sh' "$setup_script"; then
+        pass "setup.sh preserves EXIT trap (no exec before bash)"
+    else
+        fail "setup.sh uses exec before bash, bypassing cleanup trap"
+    fi
 }
 
 test_power_of_two_edge() {

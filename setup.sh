@@ -96,13 +96,16 @@ main() {
     cd "$WORKDIR"
     chmod +x ./install_unbound_interactive.sh
 
+    rc=0
     if [ "$(id -u)" -eq 0 ]; then
-        exec bash ./install_unbound_interactive.sh "$@"
+        bash ./install_unbound_interactive.sh "$@" || rc=$?
     elif command -v sudo >/dev/null 2>&1; then
-        exec sudo bash ./install_unbound_interactive.sh "$@"
+        sudo bash ./install_unbound_interactive.sh "$@" || rc=$?
     else
         error "Exécutez ce bootstrap en root ou installez sudo."
     fi
+    cleanup
+    exit "$rc"
 }
 
 main "$@"

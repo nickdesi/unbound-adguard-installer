@@ -1238,8 +1238,9 @@ PYTHON
 install_adguard_home() {
     local LATEST_VER="${_AGH_VER:-inconnue}"
 
-    if [[ -f "$AGH_BINARY" ]]; then
-        msg_ok "AdGuard Home déjà installé (idempotent)"
+    if [[ -x "$AGH_BINARY" ]]; then
+        msg_ok "AdGuard Home déjà installé (vérification mise à jour...)"
+        update_adguard_daemon || true
         configure_adguard_upstream
         return 0
     fi
@@ -1529,6 +1530,39 @@ update_unbound_daemon() {
     msg_ok "Unbound mis à jour: ${current_ver:-?} → ${new_ver:-actuel}"
 }
 
+update_adguard_daemon() {
+    [[ "$DRY_RUN" == "true" ]] && { echo "  [DRY-RUN] Mise à jour AdGuard Home simulée"; return 0; }
+
+    if [[ ! -x "$AGH_BINARY" ]]; then
+        msg_warn "AdGuard Home non trouvé dans ${AGH_BINARY}, lancement de l'installation..."
+        install_adguard_home
+        return $?
+    fi
+
+    local current_ver new_ver
+    current_ver="$("$AGH_BINARY" --version 2>/dev/null | sed -E 's/.*version //')"
+
+    msg_info "Mise à jour d'AdGuard Home..."
+
+    if ! "$AGH_BINARY" --update >> "$LOG_FILE" 2>&1; then
+        msg_error "Échec de la mise à jour d'AdGuard Home"
+        return 1
+    fi
+
+    new_ver="$("$AGH_BINARY" --version 2>/dev/null | sed -E 's/.*version //')"
+
+    if [[ -n "$new_ver" && "$new_ver" != "$current_ver" ]]; then
+        restart_service_safely AdGuardHome 30 || {
+            msg_error "Échec du redémarrage d'AdGuard Home après mise à jour"
+            return 1
+        }
+        rm -rf "${AGH_INSTALL_DIR}/agh-backup" "${AGH_INSTALL_DIR}"/agh-update-* 2>/dev/null || true
+        msg_ok "AdGuard Home mis à jour: ${current_ver:-?} → ${new_ver}"
+    else
+        msg_ok "AdGuard Home déjà à jour (${current_ver:-actuel})"
+    fi
+}
+
 _run_full_install() {
     STEP_TOTAL=4; STEP_CURRENT=0
     select_upstream || return 0
@@ -1562,8 +1596,8 @@ menu_install_update() {
             --title " Deployment Management " \
             --cancel-button "Back" \
             --ok-button "Select" \
-            --menu "DNS stack is currently active.\nWhat would you like to do?" 15 66 3 \
-            "1" "  Global Update (Script + Unbound + OS + Tuning)" \
+            --menu "DNS stack is currently active.\nWhat would you like to do?" 15 68 3 \
+            "1" "  Global Update (Script + Unbound + AdGuard + OS + Tuning)" \
             "2" "  Repair / Reconfigure (Rebuild configurations)" \
             "3" "  Fresh Reinstall (Overwrite existing setup)") || return 0
 
@@ -1573,9 +1607,10 @@ menu_install_update() {
                 msg_info "Updating Alpine packages..."
                 apk update -q && apk upgrade --no-cache
                 update_unbound_daemon
+                update_adguard_daemon
                 retune_stack
                 whiptail --title " Update Complete " \
-                    --msgbox "All components (Script, Unbound, OS, Tuning) updated successfully." 9 62
+                    --msgbox "All components (Script, Unbound, AdGuard Home, OS, Tuning) updated successfully." 9 66
                 ;;
             2)
                 select_upstream || return 0
@@ -1768,6 +1803,7 @@ show_help() {
     echo -e "  ${YW}--retune${CL}             Re-apply full hardware tuning on existing install"
     echo -e "  ${YW}--unbound-only${CL}       Install/reconfigure Unbound only"
     echo -e "  ${YW}--update-unbound${CL}     Upgrade Unbound package via apk (distro version)"
+    echo -e "  ${YW}--update-adguard${CL}     Upgrade AdGuard Home binary via built-in updater"
     echo -e "  ${YW}--update${CL}             Update this installer from GitHub"
     echo -e "  ${YW}--uninstall${CL}          Uninstall AdGuard Home and Unbound completely"
     echo -e "  ${YW}--health${CL}             Run full health check suite"
@@ -1881,7 +1917,7 @@ main() {
                 command="--benchmark-dnsperf"
                 shift
                 ;;
-            --install|--repair|--unbound-only|--health|--stats|--update|--uninstall|--update-unbound|--retune)
+            --install|--repair|--unbound-only|--health|--stats|--update|--uninstall|--update-unbound|--update-adguard|--retune)
                 [[ -z "$command" ]] || { msg_error "Plusieurs commandes détectées"; exit 1; }
                 command="$1"
                 shift
@@ -1970,6 +2006,10 @@ main() {
         --update-unbound)
             header_info
             update_unbound_daemon
+            ;;
+        --update-adguard)
+            header_info
+            update_adguard_daemon
             ;;
         --uninstall)
             header_info
