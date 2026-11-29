@@ -1691,6 +1691,7 @@ test_existing_system_tuning_preserved() {
 
     rm -f "${test_dir}/fstab.backup."* "${test_dir}/lib/common.sh" "${test_dir}/install.sh" \
         "${test_dir}/sysctl.d/99-dns-optimization.conf" "${test_dir}/openrc/unbound" \
+        "${test_dir}/openrc/AdGuardHome" \
         "${test_dir}/limits/99-unbound.conf" "${test_dir}/periodic/unbound-cache-persist" \
         "${test_dir}/sysctl.before" "${test_dir}/sysctl.after" \
         "${test_dir}/openrc.before" "${test_dir}/openrc.after" \
@@ -1767,6 +1768,153 @@ test_update_existing_installation() {
     (( TESTS_FAILED == failures_before ))
 }
 
+test_efficiency_and_resilience_defaults() {
+    echo ""
+    echo "=== Testing Efficiency & Resilience Defaults ==="
+
+    local failures_before="$TESTS_FAILED"
+    local test_dir script
+    script="${SCRIPT_DIR_TEST}/../install_unbound_interactive.sh"
+    if ! test_dir=$(mktemp -d /tmp/agh-resilience-test.XXXXXX); then
+        fail "Unable to create test directory"
+        return 1
+    fi
+
+    mkdir -p "${test_dir}/lib" "${test_dir}/conf.d" "${test_dir}/sysctl.d" \
+        "${test_dir}/openrc" "${test_dir}/limits" "${test_dir}/periodic" "${test_dir}/varlib"
+    cp "${SCRIPT_DIR_TEST}/../lib/common.sh" "${test_dir}/lib/common.sh"
+    sed \
+        -e "s|^readonly UNBOUND_CONF=.*|readonly UNBOUND_CONF=\"${test_dir}/unbound.conf\"|" \
+        -e "s|^readonly UNBOUND_CONF_NEW=.*|readonly UNBOUND_CONF_NEW=\"${test_dir}/conf.d/installer.conf\"|" \
+        -e "s|^readonly AGH_YAML=.*|readonly AGH_YAML=\"${test_dir}/AdGuardHome.yaml\"|" \
+        -e "s|/etc/sysctl.d/99-dns-optimization.conf|${test_dir}/sysctl.d/99-dns-optimization.conf|g" \
+        -e "s|/etc/conf.d|${test_dir}/openrc|g" \
+        -e "s|/etc/security/limits.d|${test_dir}/limits|g" \
+        -e "s|/etc/periodic/hourly|${test_dir}/periodic|g" \
+        -e "s|/var/lib/unbound|${test_dir}/varlib|g" \
+        -e "s|/etc/fstab|${test_dir}/fstab|g" \
+        "$script" > "${test_dir}/install.sh"
+
+    printf 'dns:\n  port: 53\n' > "${test_dir}/AdGuardHome.yaml"
+    printf '# fstab\n' > "${test_dir}/fstab"
+
+    if bash -c '
+        source "$1"
+        trap - EXIT ERR
+        test_dir="$2"
+        msg_info() { :; }
+        msg_ok() { :; }
+        msg_warn() { :; }
+        msg_error() { :; }
+        get_system_resources() { CPU_CORES=2; RAM_MB=2048; }
+        apk() { :; }
+        unbound() { echo "Version 1.21.0"; }
+        has_ipv6_connectivity() { return 1; }
+        run_cmd() { :; }
+        mkdir() { :; }
+        chown() { :; }
+        chmod() { :; }
+        sysctl() { :; }
+        modprobe() { return 1; }
+        lsmod() { return 1; }
+        tee() { return 1; }
+        mountpoint() { return 0; }
+        mount() { :; }
+        unbound-control-setup() { :; }
+        repair_unbound_trust_anchor() { :; }
+        refresh_root_hints_if_needed() { :; }
+        unbound-checkconf() { :; }
+        rc-update() { :; }
+        restart_service_safely() { :; }
+        create_backup() { :; }
+        prewarm_unbound_cache() { :; }
+
+        INTERACTIVE=false
+        SELECTED_UPSTREAM="cloudflare"
+        apply_sysctl_tuning
+        install_unbound
+        if command -v python3 &>/dev/null && python3 -c "import yaml" 2>/dev/null; then
+            configure_adguard_upstream
+        fi
+    ' _ "${test_dir}/install.sh" "$test_dir" > "${test_dir}/output" 2>&1; then
+        local conf="${test_dir}/conf.d/installer.conf"
+        local sysctl_file="${test_dir}/sysctl.d/99-dns-optimization.conf"
+        local openrc_ub="${test_dir}/openrc/unbound"
+        local openrc_agh="${test_dir}/openrc/AdGuardHome"
+        local cron_file="${test_dir}/periodic/unbound-cache-persist"
+        local agh_file="${test_dir}/AdGuardHome.yaml"
+
+        if grep -qE '^[[:space:]]*cache-min-ttl:[[:space:]]*60$' "$conf"; then
+            pass "Unbound cache-min-ttl defaults to 60s (fast CDN/DDNS failover)"
+        else
+            fail "Unbound cache-min-ttl is not set to 60s"
+        fi
+
+        if grep -qE '^[[:space:]]*harden-below-nxdomain:[[:space:]]*yes$' "$conf" &&
+            grep -qE '^[[:space:]]*access-control:[[:space:]]*127\.0\.0\.0/8 allow$' "$conf"; then
+            pass "Unbound hardening and explicit loopback access-control present"
+        else
+            fail "Unbound hardening or loopback access-control missing"
+        fi
+
+        if ! grep -qE '^[[:space:]]*forward-tcp-upstream:' "$conf" &&
+            ! grep -qE '^[[:space:]]*interface:[[:space:]]*::1$' "$conf"; then
+            pass "Redundant forward-tcp-upstream and unused ::1 interface omitted"
+        else
+            fail "Redundant forward-tcp-upstream or unused ::1 interface still present"
+        fi
+
+        if grep -qE '^net\.ipv4\.tcp_sack = 1$' "$sysctl_file" &&
+            grep -qE '^net\.core\.default_qdisc = ' "$sysctl_file"; then
+            pass "Sysctl enables tcp_sack=1 and active default_qdisc"
+        else
+            fail "Sysctl missing tcp_sack=1 or active default_qdisc"
+        fi
+
+        if grep -q 'supervisor="supervise-daemon"' "$openrc_ub" &&
+            ! grep -q 'rc_nice="5"' "$openrc_ub" &&
+            grep -q 'supervisor="supervise-daemon"' "$openrc_agh"; then
+            pass "OpenRC supervision enabled for Unbound & AdGuardHome without rc_nice=5"
+        else
+            fail "OpenRC supervision or CPU priority tuning incorrect"
+        fi
+
+        if grep -q '/var/cache/unbound/cache.dump' "$cron_file"; then
+            pass "Unbound cache persistence writes outside tmpfs (/var/cache/unbound)"
+        else
+            fail "Unbound cache persistence still writes inside tmpfs"
+        fi
+
+        if command -v python3 &>/dev/null && python3 -c "import yaml" 2>/dev/null; then
+            if AGH_FILE="$agh_file" python3 - <<'PY'
+import os, sys, yaml
+with open(os.environ["AGH_FILE"], "r", encoding="utf-8") as f:
+    cfg = yaml.safe_load(f)
+dns = cfg.get("dns", {})
+assert dns.get("fallback_dns") == ["tls://1.1.1.1", "tls://1.0.0.1"], dns.get("fallback_dns")
+assert dns.get("bootstrap_dns") == ["1.1.1.1", "1.0.0.1"], dns.get("bootstrap_dns")
+assert dns.get("ratelimit") == 300, dns.get("ratelimit")
+assert dns.get("disable_ipv6") is True, dns.get("disable_ipv6")
+assert cfg.get("querylog", {}).get("interval") == "168h"
+assert cfg.get("statistics", {}).get("interval") == "168h"
+PY
+            then
+                pass "AdGuard Home configured with fallback_dns, dual bootstrap, ratelimit and bounded retention"
+            else
+                fail "AdGuard Home resilience settings do not match expectations"
+            fi
+        else
+            pass "AdGuard Home YAML verification skipped (PyYAML unavailable locally)"
+        fi
+    else
+        fail "Efficiency & resilience test could not complete"
+        cat "${test_dir}/output"
+    fi
+
+    rm -rf "$test_dir"
+    (( TESTS_FAILED == failures_before ))
+}
+
 # ==========================================================================
 # MAIN TEST RUNNER
 # ==========================================================================
@@ -1796,6 +1944,7 @@ run_all_tests() {
     test_auto_upstream_supported_only
     test_existing_system_tuning_preserved
     test_update_existing_installation
+    test_efficiency_and_resilience_defaults
 
     echo ""
     echo "╔════════════════════════════════════════════════════════╗"
@@ -1850,6 +1999,7 @@ Tests Available:
     - auto_upstream_supported_only
     - existing_system_tuning_preserved
     - update_existing_installation
+    - efficiency_and_resilience_defaults
     - all (default)
 
 Examples:
@@ -1906,6 +2056,7 @@ if [[ -n "$SPECIFIC_TEST" ]]; then
         auto_upstream_supported_only) test_auto_upstream_supported_only ;;
         existing_system_tuning_preserved) test_existing_system_tuning_preserved ;;
         update_existing_installation) test_update_existing_installation ;;
+        efficiency_and_resilience_defaults) test_efficiency_and_resilience_defaults ;;
         *)
             echo "Unknown test: $SPECIFIC_TEST"
             show_usage

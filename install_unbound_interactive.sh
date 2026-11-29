@@ -8,7 +8,7 @@
 # Installe, configure et met à jour AdGuard Home + Unbound sur Alpine Linux LXC.
 # ==========================================================================
 # Auteur: Nicolas
-# Version: 4.0.2
+# Version: 4.1.0
 # Licence: MIT
 # ==========================================================================
 
@@ -66,7 +66,7 @@ if [[ -f "${SCRIPT_DIR}/lib/health_checks.sh" ]]; then
 fi
 
 # --- Global Constants ---
-readonly SCRIPT_VERSION="4.0.2"
+readonly SCRIPT_VERSION="4.1.0"
 readonly UNBOUND_PORT=5335
 readonly AGH_INSTALL_DIR="/opt/AdGuardHome"
 readonly AGH_BINARY="${AGH_INSTALL_DIR}/AdGuardHome"
@@ -486,8 +486,8 @@ net.ipv4.tcp_mem = 65536 131072 262144
 net.ipv4.tcp_notsent_lowat = 131072
 # Path MTU discovery pour éviter fragmentation
 net.ipv4.tcp_mtu_probing = 1
-# SACK désactivé pour les flux DNS courts (réduit CPU overhead)
-net.ipv4.tcp_sack = 0
+# SACK activé pour une reprise rapide sur perte des connexions DoT persistantes
+net.ipv4.tcp_sack = 1
 # Réduit le temps entre retransmissions DNS
 net.ipv4.tcp_syn_retries = 3
 net.ipv4.tcp_synack_retries = 2
@@ -499,7 +499,7 @@ net.ipv4.icmp_echo_ignore_all = 0
 net.ipv4.conf.all.rp_filter = 1
 
 # --- BBR / FQ cohabitation ---
-# net.core.default_qdisc = ${qdisc}  # décommenter si ${qdisc} dispo
+net.core.default_qdisc = ${qdisc}
 EOF
     then
         msg_error "Impossible d'écrire la configuration sysctl : $SYSCTL_CONF"
@@ -686,11 +686,11 @@ calculate_optimized_settings() {
 
     EDNS_BUFFER=1232
 
-    # TTLs: mode "cache extrême" pour maximiser le hit ratio, indépendamment
-    # de la RAM. serve-expired-client-timeout=0 renvoie immédiatement la
-    # réponse stale tout en rafraîchissant en tâche de fond.
-    CACHE_MIN_TTL=3600
-    CACHE_MAX_TTL=259200
+    # TTLs: cache équilibré pour combiner hit ratio élevé et bascules CDN/DDNS rapides.
+    # prefetch + serve-expired (client-timeout=0) garantissent une latence quasi nulle
+    # sans figer d'anciennes IP pendant 1 heure.
+    CACHE_MIN_TTL=60
+    CACHE_MAX_TTL=86400
     CACHE_MAX_NEGATIVE_TTL=60
     CACHE_MIN_NEGATIVE_TTL=0
     SERVE_EXPIRED_TTL=$(( 86400 * 2 ))
@@ -708,14 +708,15 @@ calculate_optimized_settings() {
     INFRA_HOST_TTL=300
     INFRA_CACHE_MIN_RTT=100
 
-    JOSTLE_TIMEOUT=$(( 80 + (NUM_THREADS * 30) + (RAM_MB / 512) ))
-    (( JOSTLE_TIMEOUT < 80 )) && JOSTLE_TIMEOUT=80
+    # Plancher à 200ms (recommandation NLnet Labs) pour ne pas dropper les handshakes DoT
+    JOSTLE_TIMEOUT=$(( 200 + (NUM_THREADS * 30) + (RAM_MB / 512) ))
+    (( JOSTLE_TIMEOUT < 200 )) && JOSTLE_TIMEOUT=200
     (( JOSTLE_TIMEOUT > 500 )) && JOSTLE_TIMEOUT=500
 
     if (( RAM_MB >= 4096 )); then
-        UNWANTED_REPLY_THRESHOLD=10000000
+        UNWANTED_REPLY_THRESHOLD=100000
     elif (( RAM_MB >= 1024 )); then
-        UNWANTED_REPLY_THRESHOLD=1000000
+        UNWANTED_REPLY_THRESHOLD=50000
     else
         UNWANTED_REPLY_THRESHOLD=10000
     fi
@@ -901,10 +902,12 @@ setup_unbound_tmpfs() {
     local cron_content
     cron_content=$(cat <<'CRONEOF'
 #!/bin/sh
-# Sauvegarde périodique du cache Unbound (unbound-adguard-installer)
+# Sauvegarde périodique du cache Unbound hors tmpfs (unbound-adguard-installer)
 if rc-service unbound status >/dev/null 2>&1 && command -v unbound-control >/dev/null; then
+    mkdir -p /var/cache/unbound && \
     /usr/sbin/unbound-control -s 127.0.0.1@8953 dump_cache > /var/lib/unbound/cache.dump 2>/dev/null && \
-    cp /var/lib/unbound/cache.dump /var/lib/unbound/cache.dump.persist 2>/dev/null
+    cp /var/lib/unbound/cache.dump /var/cache/unbound/cache.dump.tmp 2>/dev/null && \
+    mv /var/cache/unbound/cache.dump.tmp /var/cache/unbound/cache.dump 2>/dev/null
 fi
 CRONEOF
 )
@@ -925,7 +928,7 @@ CRONEOF
 setup_unbound_openrc_tuning() {
     get_system_resources
     if [[ "$DRY_RUN" == "true" ]]; then
-        echo "  [DRY-RUN] OpenRC limits: rc_ulimit=\"-n 65536 -u 4096\" + rc_nice=5"
+        echo "  [DRY-RUN] OpenRC limits: rc_ulimit=\"-n 65536 -u 4096\" + supervise-daemon (Unbound & AdGuardHome)"
         return 0
     fi
 
@@ -941,11 +944,29 @@ setup_unbound_openrc_tuning() {
 # /etc/conf.d/unbound - Optimisations AdGuard Home + Unbound Installer
 # Limites fichiers ouverts et processus
 rc_ulimit="-n 65536 -u 4096"
-# Priorite du processus
-rc_nice="5"
+# Supervision automatique (redémarrage en cas de crash/OOM)
+supervisor="supervise-daemon"
+respawn_delay=5
+respawn_max=0
 EOF
         then
             msg_error "Impossible d'écrire la configuration OpenRC"
+            return 1
+        fi
+    fi
+
+    if [[ -e /etc/conf.d/AdGuardHome || -L /etc/conf.d/AdGuardHome ]]; then
+        [[ -f /etc/conf.d/AdGuardHome ]] || { msg_error "Configuration OpenRC AdGuardHome inaccessible"; return 1; }
+        msg_info "Configuration OpenRC AdGuardHome existante conservée"
+    else
+        if ! cat > /etc/conf.d/AdGuardHome <<'EOF'
+# /etc/conf.d/AdGuardHome - Supervision automatique (unbound-adguard-installer)
+supervisor="supervise-daemon"
+respawn_delay=5
+respawn_max=0
+EOF
+        then
+            msg_error "Impossible d'écrire la configuration OpenRC AdGuardHome"
             return 1
         fi
     fi
@@ -1049,9 +1070,13 @@ install_unbound() {
     # Désactiver IPv6 sortant si pas de connectivité pour éviter les
     # timeouts coûteux sur les forwarders DoT.
     local do_ip6="yes" prefer_ip4="no"
+    local ip6_interface_line=$'\n    interface: ::1'
+    local ip6_access_line=$'\n    access-control: ::1/128 allow'
     if ! has_ipv6_connectivity; then
         do_ip6="no"
         prefer_ip4="yes"
+        ip6_interface_line=""
+        ip6_access_line=""
     fi
 
     if [[ "$DRY_RUN" != "true" ]]; then
@@ -1063,9 +1088,9 @@ EOF
         cat > "${UNBOUND_CONF_NEW}.tmp" <<EOF
 server:
     verbosity: 0
-    interface: 127.0.0.1
-    interface: ::1
+    interface: 127.0.0.1${ip6_interface_line}
     port: ${UNBOUND_PORT}
+    access-control: 127.0.0.0/8 allow${ip6_access_line}
     do-ip4: yes
     do-ip6: ${do_ip6}
     prefer-ip4: ${prefer_ip4}
@@ -1141,6 +1166,7 @@ ${anchor_directive}
     harden-glue: yes
     harden-dnssec-stripped: yes
     harden-algo-downgrade: yes
+    harden-below-nxdomain: yes
     qname-minimisation: ${QNAME_MINIMISATION}
     use-caps-for-id: no
     val-bogus-ttl: ${VAL_BOGUS_TTL}
@@ -1154,7 +1180,6 @@ ${_ADVANCED_DIRECTIVES}
 forward-zone:
     name: "."
     forward-tls-upstream: yes
-    forward-tcp-upstream: yes
     ${_UPSTREAM_LINES}
     ${_UPSTREAM_BACKUP}
 
@@ -1560,6 +1585,14 @@ PYTHON
 prewarm_unbound_cache() {
     [[ "$DRY_RUN" == "true" ]] && { echo "  [DRY-RUN] Cache pre-warming"; return 0; }
 
+    # Recharge le cache persisté hors tmpfs s'il existe
+    local persist_dump="/var/cache/unbound/cache.dump"
+    if [[ -s "$persist_dump" ]] && command -v unbound-control &>/dev/null; then
+        if unbound-control -s 127.0.0.1@8953 load_cache < "$persist_dump" &>/dev/null; then
+            msg_ok "Cache Unbound restauré depuis ${persist_dump}"
+        fi
+    fi
+
     msg_info "Préchauffage du cache Unbound..."
 
     local domains=()
@@ -1686,22 +1719,56 @@ configure_adguard_upstream() {
 
     create_backup "$AGH_YAML" || return 1
 
-    if command -v python3 &>/dev/null; then
-        if ! python3 - <<PYTHON
-import yaml, sys
-try:
-    with open("$AGH_YAML", 'r') as f:
-        config = yaml.safe_load(f) or {}
-    config.setdefault('dns', {})
-    config['dns']['upstream_dns']  = ['127.0.0.1:${UNBOUND_PORT}']
-    config['dns']['bootstrap_dns'] = ['1.1.1.1']
-    config['dns']['enable_dnssec'] = False  # Unbound already validates DNSSEC
-    config['dns']['cache_enabled'] = False  # Unbound handles DNS caching
-    config['dns']['cache_size']    = 4096   # Keep positive to satisfy AGH validation
-    config['dns']['disable_ipv6']  = True
-    config['dns']['ratelimit']     = 0      # Disable rate-limiting for local performance
+    local agh_disable_ipv6="True"
+    if has_ipv6_connectivity; then
+        agh_disable_ipv6="False"
+    fi
 
-    with open("$AGH_YAML", 'w') as f:
+    local agh_fallback_1="tls://1.1.1.1" agh_fallback_2="tls://1.0.0.1"
+    case "${SELECTED_UPSTREAM:-cloudflare}" in
+        google)
+            agh_fallback_1="tls://8.8.8.8"; agh_fallback_2="tls://8.8.4.4"
+            ;;
+        adguard)
+            agh_fallback_1="tls://94.140.14.14"; agh_fallback_2="tls://94.140.15.15"
+            ;;
+    esac
+
+    if command -v python3 &>/dev/null; then
+        if ! AGH_YAML_PATH="$AGH_YAML" \
+             AGH_UNBOUND_PORT="$UNBOUND_PORT" \
+             AGH_DISABLE_IPV6="$agh_disable_ipv6" \
+             AGH_FALLBACK_1="$agh_fallback_1" \
+             AGH_FALLBACK_2="$agh_fallback_2" \
+             python3 - <<'PYTHON'
+import os, sys, yaml
+try:
+    path = os.environ["AGH_YAML_PATH"]
+    port = os.environ["AGH_UNBOUND_PORT"]
+    disable_ipv6 = os.environ["AGH_DISABLE_IPV6"] == "True"
+    fallbacks = [os.environ["AGH_FALLBACK_1"], os.environ["AGH_FALLBACK_2"]]
+
+    with open(path, 'r', encoding='utf-8') as f:
+        config = yaml.safe_load(f) or {}
+
+    dns = config.setdefault('dns', {})
+    dns['upstream_dns']  = [f'127.0.0.1:{port}']
+    dns['fallback_dns']  = fallbacks
+    dns['bootstrap_dns'] = ['1.1.1.1', '1.0.0.1']
+    dns['enable_dnssec'] = False  # Unbound already validates DNSSEC
+    dns['cache_enabled'] = False  # Unbound handles DNS caching
+    dns['cache_size']    = 4096   # Keep positive to satisfy AGH validation
+    dns['disable_ipv6']  = disable_ipv6
+    dns['ratelimit']     = 300    # Protect LXC against runaway clients without hurting normal LAN load
+
+    # Bound querylog and statistics retention by default to protect LXC RAM/disk
+    ql = config.setdefault('querylog', {})
+    ql.setdefault('interval', '168h')
+    ql.setdefault('size_memory', 1000)
+    stats = config.setdefault('statistics', {})
+    stats.setdefault('interval', '168h')
+
+    with open(path, 'w', encoding='utf-8') as f:
         yaml.dump(config, f, default_flow_style=False, allow_unicode=True)
     print('OK')
 except Exception as e:

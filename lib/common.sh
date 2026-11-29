@@ -376,22 +376,55 @@ restart_service_safely() {
     fi
 
     # Poll loop with rc-service status and process check
+    local started=false
     while (( elapsed < timeout )); do
         if rc-service "$service" status &>/dev/null; then
-            msg_ok "Service $service actif"
-            return 0
+            started=true
+            break
         fi
         if [[ "$service" == "AdGuardHome" ]] && pgrep -x AdGuardHome &>/dev/null; then
-            msg_ok "Service $service actif"
-            return 0
+            started=true
+            break
         fi
         sleep 1
         ((++elapsed))
     done
 
-    msg_error "Timeout: $service n'est pas devenu actif après ${timeout}s"
-    rc-service "$service" status 2>/dev/null || true
-    return 1
+    if [[ "$started" != "true" ]]; then
+        msg_error "Timeout: $service n'est pas devenu actif après ${timeout}s"
+        rc-service "$service" status 2>/dev/null || true
+        return 1
+    fi
+
+    # Sonde DNS réelle si dig est disponible (vérifie que le socket répond)
+    if command -v dig &>/dev/null; then
+        local probe_port=""
+        if [[ "$service" == "unbound" ]]; then
+            probe_port="${UNBOUND_PORT:-5335}"
+        elif [[ "$service" == "AdGuardHome" ]]; then
+            probe_port="53"
+        fi
+        if [[ -n "$probe_port" ]]; then
+            local probe_ok=false probe_try=0
+            while (( probe_try < 3 )); do
+                if dig +time=2 +tries=1 +norecurse @127.0.0.1 -p "$probe_port" . NS >/dev/null 2>&1; then
+                    probe_ok=true
+                    break
+                fi
+                sleep 1
+                ((++probe_try))
+            done
+            if [[ "$probe_ok" == "true" ]]; then
+                msg_ok "Service $service actif et prêt (port ${probe_port})"
+            else
+                msg_warn "Service $service démarré mais sonde DNS sans réponse sur 127.0.0.1:${probe_port}"
+            fi
+            return 0
+        fi
+    fi
+
+    msg_ok "Service $service actif"
+    return 0
 }
 
 # ==========================================================================

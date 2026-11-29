@@ -5,6 +5,18 @@ Toutes les modifications notables de ce projet sont documentées dans ce fichier
 Le format est basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.0.0/),
 et ce projet adhère au [Semantic Versioning](https://semver.org/lang/fr/).
 
+## [4.1.0] - 2026-11-29
+
+### Amélioré
+- **Supervision OpenRC (`supervise-daemon`)** : redémarrage automatique d'Unbound et d'AdGuard Home en cas de crash ou OOM (`respawn_delay=5`, `respawn_max=0`), et suppression de `rc_nice="5"` qui dégradait la priorité CPU d'Unbound.
+- **Résilience AdGuard Home** : ajout de `fallback_dns` DoT (adapté au fournisseur), double `bootstrap_dns`, `disable_ipv6` calé sur la connectivité IPv6 réelle, `ratelimit: 300` protecteur, et rétention bornée par défaut (`168h`, `size_memory: 1000`).
+- **Tuning Unbound & réseau** : `cache-min-ttl: 60` (bascules CDN/DDNS rapides avec `prefetch` + `serve-expired`), plancher `jostle-timeout: 200`, `unwanted-reply-threshold` plafonné à `100000`, `harden-below-nxdomain: yes`, `access-control` loopback explicite, `interface: ::1` conditionnel à IPv6, `tcp_sack = 1` pour DoT et `default_qdisc` activé.
+- **Vérification DNS réelle** : `restart_service_safely` sonde le socket DNS (`dig +norecurse`) après redémarrage pour confirmer que le service répond effectivement.
+
+### Corrigé
+- **Persistance réelle du cache Unbound** : la sauvegarde horaire écrit désormais hors `tmpfs` (`/var/cache/unbound/cache.dump`) de manière atomique, et `prewarm_unbound_cache` recharge ce dump au démarrage.
+- Suppression de la directive redondante `forward-tcp-upstream: yes` (déjà impliquée par `forward-tls-upstream: yes`).
+
 ## [4.0.2] - 2026-11-29
 
 ### Modifié
