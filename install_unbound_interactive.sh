@@ -8,7 +8,7 @@
 # Installe, configure et met à jour AdGuard Home + Unbound sur Alpine Linux LXC.
 # ==========================================================================
 # Auteur: Nicolas
-# Version: 4.0.0
+# Version: 4.0.1
 # Licence: MIT
 # ==========================================================================
 
@@ -66,7 +66,7 @@ if [[ -f "${SCRIPT_DIR}/lib/health_checks.sh" ]]; then
 fi
 
 # --- Global Constants ---
-readonly SCRIPT_VERSION="4.0.0"
+readonly SCRIPT_VERSION="4.0.1"
 readonly UNBOUND_PORT=5335
 readonly AGH_INSTALL_DIR="/opt/AdGuardHome"
 readonly AGH_BINARY="${AGH_INSTALL_DIR}/AdGuardHome"

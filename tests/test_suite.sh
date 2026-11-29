@@ -604,6 +604,64 @@ EOF
     (( TESTS_FAILED == failures_before ))
 }
 
+test_update_existing_installation() {
+    echo ""
+    echo "=== Testing Update of an Existing Installation ==="
+
+    local failures_before="$TESTS_FAILED"
+    local test_dir repo_dir
+    repo_dir="${SCRIPT_DIR_TEST}/.."
+    if ! test_dir=$(mktemp -d /tmp/agh-script-update-test.XXXXXX); then
+        fail "Unable to create test directory"
+        return 1
+    fi
+
+    mkdir -p "${test_dir}/installed/lib" "${test_dir}/download/lib"
+    sed 's/^readonly SCRIPT_VERSION="[^"]*"/readonly SCRIPT_VERSION="4.0.0"/' \
+        "${repo_dir}/install_unbound_interactive.sh" > "${test_dir}/installed/install_unbound_interactive.sh"
+    echo "# Old installation fixture" >> "${test_dir}/installed/install_unbound_interactive.sh"
+    cp "${repo_dir}/lib/common.sh" "${test_dir}/installed/lib/common.sh"
+
+    if bash -c '
+        test_dir="$1"
+        repo_dir="$2"
+        source "${test_dir}/installed/install_unbound_interactive.sh"
+        trap - EXIT ERR
+        msg_info() { :; }
+        msg_ok() { :; }
+        download_with_retry() { :; }
+        mktemp() { printf "%s\n" "${test_dir}/download"; }
+        rm() { :; }
+        tar() {
+            [[ "$1" == "-tzf" ]] && return 0
+            [[ "$1" == "-xzf" ]] || return 1
+            cp "${repo_dir}/install_unbound_interactive.sh" "${test_dir}/download/install_unbound_interactive.sh"
+            cp "${repo_dir}/setup.sh" "${test_dir}/download/setup.sh"
+            cp "${repo_dir}/lib/common.sh" "${test_dir}/download/lib/common.sh"
+        }
+        update_script
+    ' _ "$test_dir" "$repo_dir" > "${test_dir}/output" 2>&1; then
+        if cmp -s "${repo_dir}/install_unbound_interactive.sh" \
+            "${test_dir}/installed/install_unbound_interactive.sh"; then
+            pass "Version 4.0.0 installations receive the updated script"
+        else
+            fail "Version 4.0.0 installations skipped the updated script"
+        fi
+    else
+        fail "Existing installation update test could not complete"
+        cat "${test_dir}/output"
+    fi
+
+    rm -f "${test_dir}/installed/install_unbound_interactive.sh" \
+        "${test_dir}/installed/setup.sh" "${test_dir}/installed/lib/common.sh" \
+        "${test_dir}/download/install_unbound_interactive.sh" \
+        "${test_dir}/download/setup.sh" "${test_dir}/download/lib/common.sh" \
+        "${test_dir}/output"
+    rmdir "${test_dir}/installed/lib" "${test_dir}/installed" \
+        "${test_dir}/download/lib" "${test_dir}/download" "$test_dir"
+    (( TESTS_FAILED == failures_before ))
+}
+
 # ==========================================================================
 # MAIN TEST RUNNER
 # ==========================================================================
@@ -625,6 +683,7 @@ run_all_tests() {
     test_performance_profile_boundaries
     test_validate_ipv4_edge
     test_global_update_preserves_unbound_config
+    test_update_existing_installation
 
     echo ""
     echo "╔════════════════════════════════════════════════════════╗"
@@ -671,6 +730,7 @@ Tests Available:
     - atomic_write
     - performance_defaults
     - global_update_preserves_unbound_config
+    - update_existing_installation
     - all (default)
 
 Examples:
@@ -719,6 +779,7 @@ if [[ -n "$SPECIFIC_TEST" ]]; then
         atomic_write) test_atomic_write ;;
         performance_defaults) test_performance_defaults ;;
         global_update_preserves_unbound_config) test_global_update_preserves_unbound_config ;;
+        update_existing_installation) test_update_existing_installation ;;
         *)
             echo "Unknown test: $SPECIFIC_TEST"
             show_usage
