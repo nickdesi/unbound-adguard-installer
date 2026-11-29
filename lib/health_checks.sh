@@ -532,7 +532,7 @@ generate_dnsperf_queryfile() {
         "1.1.1.1 A"
         "one.one.one.one A"
         "dns.google A"
-        "dns.quad9.net A"
+        "dns.adguard.com A"
         "unbound.docs.nlnetlabs.nl A"
         "adguard.com A"
         "raw.githubusercontent.com A"

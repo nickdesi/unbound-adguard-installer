@@ -5,6 +5,18 @@ Toutes les modifications notables de ce projet sont documentées dans ce fichier
 Le format est basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.0.0/),
 et ce projet adhère au [Semantic Versioning](https://semver.org/lang/fr/).
 
+## [4.0.2] - 2026-11-29
+
+### Modifié
+- Les mises à jour, réparations, réinstallations et ajustements conservent les configurations AdGuard Home, Unbound et les réglages système existants.
+- Quad9 n'est plus proposé ; ses serveurs sont retirés des zones Unbound prises en charge, avec Cloudflare uniquement si aucun autre serveur ne reste.
+- Le benchmark automatique mesure les requêtes DNS/UDP sur le port 53 et ne change pas le fournisseur si tous les tests échouent.
+
+### Corrigé
+- Les changements de serveurs Unbound sont sauvegardés et validés, avec tentative de restauration en cas d'échec ; les inclusions externes ou ambiguës sont refusées.
+- Le montage tmpfs ne masque pas les données existantes et une sauvegarde de `fstab` est obligatoire avant modification.
+- Les erreurs de sauvegarde et de tuning ne sont plus annoncées comme des mises à jour réussies.
+
 ## [4.0.1] - 2026-11-29
 
 ### Corrigé

@@ -8,7 +8,7 @@
 # Installe, configure et met à jour AdGuard Home + Unbound sur Alpine Linux LXC.
 # ==========================================================================
 # Auteur: Nicolas
-# Version: 4.0.1
+# Version: 4.0.2
 # Licence: MIT
 # ==========================================================================
 
@@ -66,12 +66,12 @@ if [[ -f "${SCRIPT_DIR}/lib/health_checks.sh" ]]; then
 fi
 
 # --- Global Constants ---
-readonly SCRIPT_VERSION="4.0.1"
+readonly SCRIPT_VERSION="4.0.2"
 readonly UNBOUND_PORT=5335
 readonly AGH_INSTALL_DIR="/opt/AdGuardHome"
 readonly AGH_BINARY="${AGH_INSTALL_DIR}/AdGuardHome"
 readonly AGH_YAML="${AGH_INSTALL_DIR}/AdGuardHome.yaml"
-readonly VALID_UPSTREAMS=("cloudflare" "quad9" "google" "adguard")
+readonly VALID_UPSTREAMS=("cloudflare" "google" "adguard")
 readonly ROOT_HINTS_FILE="/etc/unbound/root.hints"
 readonly ROOT_HINTS_MAX_AGE_DAYS=30
 readonly UNBOUND_CONF="/etc/unbound/unbound.conf"
@@ -84,6 +84,7 @@ readonly UPDATE_REF="main"
 # Global State Variables (mutable)
 INTERACTIVE=true
 SELECTED_UPSTREAM="cloudflare"
+UPSTREAM_EXPLICIT=false
 DRY_RUN=false
 CPU_CORES=1
 RAM_MB=512
@@ -321,27 +322,22 @@ auto_benchmark_upstream() {
     local fastest="" best_ms=99999 ms name
     local -A UPSTREAM_MAP=(
         [cloudflare]="1.1.1.1"
-        [quad9]="9.9.9.9"
         [google]="8.8.8.8"
         [adguard]="94.140.14.14"
-        [mullvad]="194.242.2.2"
-        [controld]="76.76.2.0"
-        [dns0]="193.110.81.254"
     )
     local -A UPSTREAM_DISPLAY=(
         [cloudflare]="Cloudflare"
-        [quad9]="Quad9"
         [google]="Google"
         [adguard]="AdGuard"
-        [mullvad]="Mullvad"
-        [controld]="ControlD"
-        [dns0]="DNS0.eu"
     )
-    msg_info "Benchmark des upstreams DoT (5 mesures par upstream)..."
+    msg_info "Benchmark DNS UDP sur le port 53 (5 mesures par fournisseur DoT)..."
     # Probe tous les upstreams en parallèle (1 job par upstream) pour
-    # diviser le temps mural par ~7 au lieu de sonder séquentiellement.
+    # diviser le temps mural par ~3 au lieu de sonder séquentiellement.
     local tmp_dir
-    tmp_dir=$(mktemp -d)
+    if ! tmp_dir=$(mktemp -d); then
+        msg_error "Impossible de préparer le benchmark DNS."
+        return 1
+    fi
     for name in "${!UPSTREAM_MAP[@]}"; do
         local ip="${UPSTREAM_MAP[$name]}"
         (
@@ -366,7 +362,11 @@ auto_benchmark_upstream() {
     for name in "${!UPSTREAM_MAP[@]}"; do
         local ip="${UPSTREAM_MAP[$name]}"
         local res
-        res=$(< "${tmp_dir}/${name}.times" 2>/dev/null)
+        if [[ ! -f "${tmp_dir}/${name}.times" ]]; then
+            msg_warn "  ${UPSTREAM_DISPLAY[$name]} (${ip}) → résultat indisponible"
+            continue
+        fi
+        res=$(< "${tmp_dir}/${name}.times")
         if [[ "$res" == "fail" || -z "$res" ]]; then
             msg_warn "  ${UPSTREAM_DISPLAY[$name]} (${ip}) → timeout"
             continue
@@ -394,7 +394,8 @@ auto_benchmark_upstream() {
         SELECTED_UPSTREAM="$fastest"
         msg_ok "Upstream sélectionné: ${UPSTREAM_DISPLAY[$fastest]} (p95 ${best_ms}ms)"
     else
-        msg_warn "Benchmark échoué, garde cloudflare par défaut"
+        msg_error "Benchmark échoué : aucun fournisseur sélectionné."
+        return 1
     fi
     log "Auto-upstream: ${SELECTED_UPSTREAM} (${best_ms}ms p95)"
 }
@@ -404,6 +405,20 @@ auto_benchmark_upstream() {
 apply_sysctl_tuning() {
     msg_info "Application des optimisations réseau (sysctl)"
     local SYSCTL_CONF="/etc/sysctl.d/99-dns-optimization.conf"
+    if [[ -e "$SYSCTL_CONF" || -L "$SYSCTL_CONF" ]]; then
+        if [[ ! -f "$SYSCTL_CONF" ]]; then
+            msg_error "Configuration sysctl inaccessible : $SYSCTL_CONF"
+            return 1
+        fi
+        if [[ "$DRY_RUN" == "true" ]]; then
+            msg_ok "[DRY-RUN] Configuration sysctl existante conservée"
+        elif sysctl -p "$SYSCTL_CONF" &>/dev/null; then
+            msg_ok "Configuration sysctl existante conservée et appliquée"
+        else
+            msg_warn "Configuration sysctl conservée, application partielle"
+        fi
+        return 0
+    fi
     if [[ "$DRY_RUN" == "true" ]]; then
         echo "  [DRY-RUN] Écriture de $SYSCTL_CONF"
         return 0
@@ -437,7 +452,7 @@ apply_sysctl_tuning() {
         qdisc="fq"
     fi
 
-    cat > "$SYSCTL_CONF" <<EOF
+    if ! cat > "$SYSCTL_CONF" <<EOF
 # Optimisations DNS avancées (Généré par Installer v${SCRIPT_VERSION})
 # Profil RAM: ${RAM_MB}MB — AdGuard Home + Unbound cohabitent
 
@@ -486,6 +501,10 @@ net.ipv4.conf.all.rp_filter = 1
 # --- BBR / FQ cohabitation ---
 # net.core.default_qdisc = ${qdisc}  # décommenter si ${qdisc} dispo
 EOF
+    then
+        msg_error "Impossible d'écrire la configuration sysctl : $SYSCTL_CONF"
+        return 1
+    fi
     if sysctl -p "$SYSCTL_CONF" &>/dev/null; then
         msg_ok "Optimisations sysctl avancées appliquées (profil ${RAM_MB}MB, qdisc: ${qdisc})"
     else
@@ -763,18 +782,86 @@ setup_unbound_tmpfs() {
         return 0
     fi
 
-    # Sauvegarde le dump existant si présent
-    local dump_file="/var/lib/unbound/cache.dump"
-    local dump_backup="/var/lib/unbound/cache.dump.persist"
-    if [[ -f "$dump_file" ]]; then
-        cp -a "$dump_file" "$dump_backup" 2>/dev/null || true
+    local mounted=false existing_content newline_count fstab_backup="" fstab_candidate=""
+    if mountpoint -q /var/lib/unbound 2>/dev/null; then
+        mounted=true
+    else
+        if ! existing_content=$(ls -A /var/lib/unbound); then
+            msg_error "Impossible de vérifier les données Unbound existantes"
+            return 1
+        fi
+        if [[ -n "$existing_content" ]]; then
+            msg_warn "tmpfs non monté : /var/lib/unbound contient déjà des données"
+            return 0
+        fi
     fi
 
-    # Montage tmpfs
-    if ! mountpoint -q /var/lib/unbound 2>/dev/null; then
+    local fstab_entry="tmpfs  /var/lib/unbound  tmpfs  defaults,size=${tmpfs_size}M,noatime,nodiratime,mode=755,uid=unbound,gid=unbound  0  0"
+    if ! grep -qs "/var/lib/unbound" /etc/fstab; then
+        if [[ -L /etc/fstab ]]; then
+            msg_error "Lien symbolique /etc/fstab non modifié automatiquement"
+            return 1
+        fi
+        if [[ -e /etc/fstab && ! -f /etc/fstab ]]; then
+            msg_error "Fichier /etc/fstab inaccessible"
+            return 1
+        fi
+        if [[ -f /etc/fstab ]]; then
+            if ! fstab_backup=$(mktemp /etc/fstab.backup.XXXXXX); then
+                msg_error "Impossible de sauvegarder /etc/fstab"
+                return 1
+            fi
+            if ! cp -p /etc/fstab "$fstab_backup"; then
+                rm -f "$fstab_backup"
+                msg_error "Échec de la sauvegarde de /etc/fstab"
+                return 1
+            fi
+        fi
+        if ! fstab_candidate=$(mktemp /etc/fstab.candidate.XXXXXX); then
+            msg_error "Impossible de préparer /etc/fstab"
+            return 1
+        fi
+        if [[ -n "$fstab_backup" ]]; then
+            if ! cp -p "$fstab_backup" "$fstab_candidate"; then
+                rm -f "$fstab_candidate"
+                msg_error "Impossible de préparer /etc/fstab"
+                return 1
+            fi
+        elif ! chmod 644 "$fstab_candidate"; then
+            rm -f "$fstab_candidate"
+            msg_error "Impossible de préparer /etc/fstab"
+            return 1
+        fi
+        if [[ -s "$fstab_candidate" ]]; then
+            if ! newline_count=$(tail -c 1 "$fstab_candidate" | wc -l); then
+                rm -f "$fstab_candidate"
+                msg_error "Impossible de lire la fin de /etc/fstab"
+                return 1
+            fi
+            if (( newline_count == 0 )) && ! printf '\n' >> "$fstab_candidate"; then
+                rm -f "$fstab_candidate"
+                msg_error "Impossible de préparer l'entrée tmpfs"
+                return 1
+            fi
+        fi
+        if ! printf '%s\n' "$fstab_entry" >> "$fstab_candidate"; then
+            rm -f "$fstab_candidate"
+            msg_error "Impossible d'écrire l'entrée tmpfs"
+            return 1
+        fi
+    fi
+
+    local dump_file="/var/lib/unbound/cache.dump"
+    local dump_backup="/var/lib/unbound/cache.dump.persist"
+    if [[ -f "$dump_file" ]] && ! cp -a "$dump_file" "$dump_backup"; then
+        msg_warn "Impossible de sauvegarder le cache Unbound"
+    fi
+
+    if [[ "$mounted" == "false" ]]; then
         if mount -t tmpfs -o "size=${tmpfs_size}M,noatime,nodiratime,mode=755,uid=unbound,gid=unbound" tmpfs /var/lib/unbound 2>/dev/null; then
             msg_ok "tmpfs monté sur /var/lib/unbound (${tmpfs_size}M)"
         else
+            [[ -z "$fstab_candidate" ]] || rm -f "$fstab_candidate"
             msg_warn "Impossible de monter tmpfs (LXC non-privilégié ?) — fallback disque"
             return 0
         fi
@@ -782,20 +869,34 @@ setup_unbound_tmpfs() {
         msg_ok "tmpfs déjà actif sur /var/lib/unbound"
     fi
 
-    # Restaure le dump persisté
-    if [[ -f "$dump_backup" ]]; then
-        cp -a "$dump_backup" "$dump_file" 2>/dev/null || true
+    if [[ -f "$dump_backup" ]] && ! cp -a "$dump_backup" "$dump_file"; then
+        msg_warn "Impossible de restaurer le cache Unbound"
     fi
 
-    # Ajoute l'entrée fstab pour persistance au reboot
-    local fstab_entry="tmpfs  /var/lib/unbound  tmpfs  defaults,size=${tmpfs_size}M,noatime,nodiratime,mode=755,uid=unbound,gid=unbound  0  0"
-    if ! grep -qs "/var/lib/unbound" /etc/fstab; then
-        echo "$fstab_entry" >> /etc/fstab
+    if [[ -n "$fstab_candidate" ]]; then
+        if [[ -n "$fstab_backup" ]] && ! cmp -s /etc/fstab "$fstab_backup"; then
+            rm -f "$fstab_candidate"
+            msg_error "/etc/fstab a changé pendant la préparation"
+            return 1
+        fi
+        if [[ -z "$fstab_backup" && ( -e /etc/fstab || -L /etc/fstab ) ]]; then
+            rm -f "$fstab_candidate"
+            msg_error "/etc/fstab a été créé pendant la préparation"
+            return 1
+        fi
+        if ! mv "$fstab_candidate" /etc/fstab; then
+            rm -f "$fstab_candidate"
+            msg_error "Impossible d'appliquer l'entrée tmpfs"
+            return 1
+        fi
         msg_ok "Entrée fstab ajoutée pour /var/lib/unbound"
     fi
 
     # Crée la tâche cron périodique Alpine (/etc/periodic/hourly)
-    mkdir -p /etc/periodic/hourly
+    if ! mkdir -p /etc/periodic/hourly; then
+        msg_error "Impossible de préparer la tâche périodique Unbound"
+        return 1
+    fi
     local cron_script="/etc/periodic/hourly/unbound-cache-persist"
     local cron_content
     cron_content=$(cat <<'CRONEOF'
@@ -807,9 +908,17 @@ if rc-service unbound status >/dev/null 2>&1 && command -v unbound-control >/dev
 fi
 CRONEOF
 )
-    atomic_write "$cron_script" "$cron_content"
-    chmod +x "$cron_script"
-    msg_ok "Persistance périodique du cache configurée"
+    if [[ -e "$cron_script" || -L "$cron_script" ]]; then
+        if [[ ! -f "$cron_script" ]]; then
+            msg_error "Tâche cache inaccessible : $cron_script"
+            return 1
+        fi
+        msg_ok "Tâche périodique existante conservée"
+    else
+        atomic_write "$cron_script" "$cron_content" || return 1
+        chmod +x "$cron_script" || return 1
+        msg_ok "Persistance périodique du cache configurée"
+    fi
 }
 
 # --- OpenRC & Resource Limits Tuning pour Unbound sur Alpine ---
@@ -820,36 +929,76 @@ setup_unbound_openrc_tuning() {
         return 0
     fi
 
-    mkdir -p /etc/conf.d
-    cat > /etc/conf.d/unbound <<'EOF'
+    if ! mkdir -p /etc/conf.d; then
+        msg_error "Impossible de préparer la configuration OpenRC"
+        return 1
+    fi
+    if [[ -e /etc/conf.d/unbound || -L /etc/conf.d/unbound ]]; then
+        [[ -f /etc/conf.d/unbound ]] || { msg_error "Configuration OpenRC inaccessible"; return 1; }
+        msg_info "Configuration OpenRC existante conservée"
+    else
+        if ! cat > /etc/conf.d/unbound <<'EOF'
 # /etc/conf.d/unbound - Optimisations AdGuard Home + Unbound Installer
 # Limites fichiers ouverts et processus
 rc_ulimit="-n 65536 -u 4096"
 # Priorite du processus
 rc_nice="5"
 EOF
+        then
+            msg_error "Impossible d'écrire la configuration OpenRC"
+            return 1
+        fi
+    fi
 
-    mkdir -p /etc/security/limits.d
-    cat > /etc/security/limits.d/99-unbound.conf <<'EOF'
+    if ! mkdir -p /etc/security/limits.d; then
+        msg_error "Impossible de préparer les limites Unbound"
+        return 1
+    fi
+    if [[ -e /etc/security/limits.d/99-unbound.conf || -L /etc/security/limits.d/99-unbound.conf ]]; then
+        [[ -f /etc/security/limits.d/99-unbound.conf ]] || { msg_error "Limites Unbound inaccessibles"; return 1; }
+        msg_info "Limites Unbound existantes conservées"
+    else
+        if ! cat > /etc/security/limits.d/99-unbound.conf <<'EOF'
 unbound soft nofile 65536
 unbound hard nofile 65536
 unbound soft nproc 4096
 unbound hard nproc 4096
 EOF
+        then
+            msg_error "Impossible d'écrire les limites Unbound"
+            return 1
+        fi
+    fi
 
-    msg_ok "Tuning OpenRC: rc_ulimit=\"-n 65536 -u 4096\", nice=5"
+    msg_ok "Configuration OpenRC et limites conservées ou initialisées"
 }
 
 install_unbound() {
+    local requested_upstream="${1:-}"
+    local existing_config=false
+    [[ -f "$UNBOUND_CONF" || -f "$UNBOUND_CONF_NEW" ]] && existing_config=true
+
     if ! apk info -e unbound &>/dev/null; then
         msg_info "Installation du paquet Unbound"
-        run_cmd apk add --no-cache unbound ca-certificates bind-tools &>/dev/null
+        if ! run_cmd apk add --no-cache unbound ca-certificates bind-tools &>/dev/null; then
+            msg_error "Échec de l'installation du paquet Unbound"
+            return 1
+        fi
         msg_ok "Unbound installé"
     else
         msg_ok "Paquet Unbound déjà présent"
     fi
 
     calculate_optimized_settings
+
+    if [[ "$existing_config" == "true" ]]; then
+        msg_info "Configuration Unbound existante conservée"
+        preserve_unbound_configuration "$requested_upstream" || return 1
+        setup_unbound_tmpfs || return 1
+        setup_unbound_openrc_tuning || return 1
+        prewarm_unbound_cache || return 1
+        return 0
+    fi
 
     if [[ -f "/etc/unbound/unbound.conf" ]]; then
         run_cmd mv "/etc/unbound/unbound.conf" "/etc/unbound/unbound.conf.backup.$(date +%s)"
@@ -881,11 +1030,7 @@ install_unbound() {
     case "$SELECTED_UPSTREAM" in
         cloudflare)
             _UPSTREAM_LINES=$'    forward-addr: 1.1.1.1@853#cloudflare-dns.com\n    forward-addr: 1.0.0.1@853#cloudflare-dns.com'
-            _UPSTREAM_BACKUP=$'    forward-addr: 9.9.9.9@853#dns.quad9.net'
-            ;;
-        quad9)
-            _UPSTREAM_LINES=$'    forward-addr: 9.9.9.9@853#dns.quad9.net\n    forward-addr: 149.112.112.112@853#dns.quad9.net'
-            _UPSTREAM_BACKUP=$'    forward-addr: 1.1.1.1@853#cloudflare-dns.com'
+            _UPSTREAM_BACKUP=""
             ;;
         google)
             _UPSTREAM_LINES=$'    forward-addr: 8.8.8.8@853#dns.google\n    forward-addr: 8.8.4.4@853#dns.google'
@@ -896,8 +1041,8 @@ install_unbound() {
             _UPSTREAM_BACKUP=$'    forward-addr: 1.1.1.1@853#cloudflare-dns.com'
             ;;
         *)
-            _UPSTREAM_LINES=$'    forward-addr: 1.1.1.1@853#cloudflare-dns.com\n    forward-addr: 1.0.0.1@853#cloudflare-dns.com'
-            _UPSTREAM_BACKUP=$'    forward-addr: 9.9.9.9@853#dns.quad9.net'
+            msg_error "Fournisseur DNS non pris en charge : ${SELECTED_UPSTREAM}"
+            return 1
             ;;
     esac
 
@@ -1058,14 +1203,14 @@ EOF
         rc-update add unbound default &>/dev/null || true
 
         # Montage tmpfs pour cache Unbound (si RAM suffisante)
-        setup_unbound_tmpfs
+        setup_unbound_tmpfs || return 1
         # Tuning OpenRC & limites ressources
-        setup_unbound_openrc_tuning
+        setup_unbound_openrc_tuning || return 1
 
         restart_service_safely unbound 30 || { msg_error "Échec redémarrage sécurisé Unbound"; exit 1; }
         msg_ok "Configuration Unbound valide et service redémarré"
 
-        prewarm_unbound_cache
+        prewarm_unbound_cache || return 1
     else
         msg_error "Configuration Unbound invalide !"
         printf '%s\n' "$checkconf_output"
@@ -1076,6 +1221,341 @@ EOF
 
 
 # --- Cache Pre-warming ---
+
+preserve_unbound_configuration() {
+    local provider="${1:-}"
+    local conf_dir="${UNBOUND_CONF_NEW%/*}" file snapshot candidate backup i
+    local -a files=() snapshots=() candidates=() backups=() changed=() applied=() args=()
+    local file_count=0 snapshot_count=0 candidate_count=0 changed_count=0 applied_count=0
+    local failed=false restart_failed=false restore_failed=false
+
+    if [[ "$DRY_RUN" == "true" ]]; then
+        msg_ok "[DRY-RUN] Configuration Unbound conservée ; retrait de Quad9 simulé"
+        return 0
+    fi
+
+    if ! unbound-checkconf; then
+        msg_error "Configuration Unbound invalide ; aucune modification effectuée."
+        return 1
+    fi
+
+    if [[ -f "$UNBOUND_CONF" ]]; then
+        files+=("$UNBOUND_CONF")
+        file_count=$((file_count + 1))
+    fi
+    for file in "$conf_dir"/*.conf; do
+        [[ -f "$file" && "$file" != "$UNBOUND_CONF" ]] || continue
+        files+=("$file")
+        file_count=$((file_count + 1))
+    done
+
+    for file in "${files[@]+"${files[@]}"}"; do
+        if ! snapshot=$(mktemp "${file}.original.XXXXXX"); then
+            msg_error "Impossible de préparer la sauvegarde de $file"
+            failed=true
+            break
+        fi
+        snapshots+=("$snapshot")
+        snapshot_count=$((snapshot_count + 1))
+        if ! cp -p "$file" "$snapshot"; then
+            msg_error "Impossible de lire la configuration $file"
+            failed=true
+            break
+        fi
+        if ! candidate=$(mktemp "${file}.candidate.XXXXXX"); then
+            msg_error "Impossible de préparer la configuration $file"
+            failed=true
+            break
+        fi
+        candidates+=("$candidate")
+        candidate_count=$((candidate_count + 1))
+        if ! cp -p "$snapshot" "$candidate"; then
+            msg_error "Impossible de préparer la configuration $file"
+            failed=true
+            break
+        fi
+        args+=("$file" "$snapshot" "$candidate")
+        backups+=("")
+    done
+
+    if [[ "$failed" == "false" ]] && (( file_count > 0 )); then
+        if ! python3 - "$provider" "$UNBOUND_CONF" "$conf_dir" "${args[@]}" <<'PYTHON'
+import glob
+import ipaddress
+import os
+import re
+import sys
+
+providers = {
+    "cloudflare": ["1.1.1.1@853#cloudflare-dns.com", "1.0.0.1@853#cloudflare-dns.com"],
+    "google": ["8.8.8.8@853#dns.google", "8.8.4.4@853#dns.google", "1.1.1.1@853#cloudflare-dns.com"],
+    "adguard": ["94.140.14.14@853#dns.adguard.com", "94.140.15.15@853#dns.adguard.com", "1.1.1.1@853#cloudflare-dns.com"],
+}
+quad9_ipv4 = {
+    "9.9.9.9", "9.9.9.10", "9.9.9.11", "9.9.9.12",
+    "149.112.112.112", "149.112.112.10", "149.112.112.11", "149.112.112.12",
+}
+quad9_ipv6 = ipaddress.ip_network("2620:fe::/32")
+sections = {
+    "server", "forward-zone", "stub-zone", "auth-zone", "view", "remote-control",
+    "python", "dnstap", "cachedb", "dnscrypt", "ipsecmod", "rpz", "dynlib",
+}
+directive = re.compile(r"^([ \t]*)([A-Za-z][A-Za-z0-9_-]*):[ \t]*(.*)$")
+
+
+def parse_line(line):
+    match = directive.match(line.rstrip("\r\n"))
+    if not match:
+        return None
+    indent, key, value = match.groups()
+    return indent, key.lower(), value.strip()
+
+
+def argument(value):
+    if value.startswith('"'):
+        match = re.match(r'^"([^"]*)"(?:[ \t]*(?:#.*)?)?$', value)
+        if not match:
+            raise ValueError("directive Unbound entre guillemets non prise en charge")
+        return match.group(1)
+    return value.split(None, 1)[0] if value else ""
+
+
+def is_quad9(value):
+    endpoint, _, tls_name = argument(value).lower().partition("#")
+    host = endpoint.rsplit("@", 1)[0].strip("[]").rstrip(".")
+    tls_name = tls_name.rstrip(".")
+    if any(name == "quad9.net" or name.endswith(".quad9.net") for name in (host, tls_name)):
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return str(address) in quad9_ipv4 or (address.version == 6 and address in quad9_ipv6)
+
+
+def transform(text, provider, path, global_tls, global_tls_ambiguous):
+    lines = text.splitlines(keepends=True)
+    fields = [parse_line(line) for line in lines]
+    blocks = []
+    start = None
+    for index, field in enumerate(fields):
+        if field is None:
+            continue
+        indent, key, value = field
+        if not value or value.startswith("#"):
+            if key in sections or (not indent and key not in {"include"}):
+                if start is not None:
+                    blocks.append((start, index))
+                start = index if key == "forward-zone" else None
+    if start is not None:
+        blocks.append((start, len(lines)))
+
+    covered = set()
+    replacements = {}
+    root_count = 0
+    for start, end in blocks:
+        covered.update(range(start, end))
+        entries = [(index, fields[index]) for index in range(start + 1, end) if fields[index]]
+        names = [argument(field[2]) for _, field in entries if field[1] == "name"]
+        is_root = names == ["."]
+        if is_root:
+            root_count += 1
+        forwarders = [(index, field) for index, field in entries if field[1] in {"forward-addr", "forward-host"}]
+        quad9 = [(index, field) for index, field in forwarders if is_quad9(field[2])]
+        replace_root = bool(provider) and is_root
+        if not quad9 and not replace_root:
+            continue
+        if global_tls_ambiguous:
+            raise ValueError(f"{path}: paramètres TLS globaux contradictoires")
+        if len(names) != 1 or any(field[1] in {"include", "include-toplevel"} for _, field in entries):
+            raise ValueError(f"{path}: zone DNS avec include ou nom ambigu ; modification manuelle nécessaire")
+
+        tls = [argument(field[2]).lower() for _, field in entries
+               if field[1] in {"forward-tls-upstream", "forward-ssl-upstream"}]
+        tls_enabled = global_tls or (bool(tls) and tls[-1] == "yes")
+        if replace_root:
+            if not forwarders or not tls_enabled:
+                raise ValueError(f"{path}: zone racine DoT non reconnue ; configuration conservée")
+            wanted = providers[provider]
+            if all(field[1] == "forward-addr" for _, field in forwarders) and [
+                argument(field[2]) for _, field in forwarders
+            ] == wanted:
+                continue
+            removed = forwarders
+            replacement = wanted
+        else:
+            removed = quad9
+            remaining = len(forwarders) - len(quad9)
+            replacement = []
+            if not remaining:
+                replacement = providers["cloudflare"] if tls_enabled else ["1.1.1.1", "1.0.0.1"]
+
+        first = removed[0][0]
+        for index, field in removed:
+            indent, _, value = field
+            ending = "\r\n" if lines[index].endswith("\r\n") else "\n"
+            output = ""
+            if index == first:
+                output = "".join(f"{indent}forward-addr: {address}{ending}" for address in replacement)
+            comment = re.search(r"[ \t]+(#.*)$", value)
+            if comment:
+                output += f"{indent}{comment.group(1)}{ending}"
+            replacements[index] = output
+
+    for index, field in enumerate(fields):
+        if field and field[1] in {"forward-addr", "forward-host", "stub-addr", "stub-host"}:
+            if is_quad9(field[2]) and (index not in covered or field[1].startswith("stub-")):
+                raise ValueError(f"{path}: adresse Quad9 dans une zone non prise en charge")
+    return "".join(replacements.get(index, line) for index, line in enumerate(lines)), root_count
+
+
+try:
+    provider = sys.argv[1]
+    if provider and provider not in providers:
+        raise ValueError("fournisseur DNS non pris en charge")
+    main_path = os.path.abspath(sys.argv[2])
+    conf_dir = os.path.abspath(sys.argv[3])
+    arguments = sys.argv[4:]
+    if len(arguments) % 3:
+        raise ValueError("liste des configurations incomplète")
+    files = {}
+    for offset in range(0, len(arguments), 3):
+        path, snapshot, candidate = arguments[offset:offset + 3]
+        with open(snapshot, encoding="utf-8", errors="surrogateescape", newline="") as source:
+            files[os.path.abspath(path)] = (path, candidate, source.read())
+    if main_path not in files:
+        raise ValueError("configuration Unbound principale introuvable")
+
+    active = set()
+    pending = [main_path]
+    while pending:
+        path = pending.pop()
+        if path in active:
+            continue
+        active.add(path)
+        for line in files[path][2].splitlines():
+            field = parse_line(line)
+            if not field or field[1] not in {"include", "include-toplevel"}:
+                continue
+            include = argument(field[2])
+            if not os.path.isabs(include):
+                raise ValueError(f"{path}: include relatif non pris en charge : {include}")
+            matches = glob.glob(include)
+            if not matches and (os.path.dirname(os.path.normpath(include)) != conf_dir
+                                or not glob.has_magic(os.path.basename(include))):
+                raise ValueError(f"{path}: include non pris en charge : {include}")
+            for included in matches:
+                included = os.path.abspath(included)
+                if included not in files:
+                    raise ValueError(f"{path}: include externe non pris en charge : {included}")
+                pending.append(included)
+
+    global_tls_values = set()
+    for path in active:
+        for line in files[path][2].splitlines():
+            field = parse_line(line)
+            if field and field[1] in {"tls-upstream", "ssl-upstream"}:
+                value = argument(field[2]).lower()
+                if value not in {"yes", "no"}:
+                    raise ValueError(f"{path}: paramètre TLS global non reconnu")
+                global_tls_values.add(value)
+
+    results = []
+    roots = 0
+    for key, (path, candidate, text) in files.items():
+        if key not in active:
+            continue
+        updated, count = transform(text, provider, path, "yes" in global_tls_values,
+                                   len(global_tls_values) > 1)
+        roots += count
+        results.append((candidate, updated))
+    if provider and roots != 1:
+        raise ValueError("une seule zone DNS racine est requise pour changer de fournisseur")
+    for candidate, updated in results:
+        with open(candidate, "w", encoding="utf-8", errors="surrogateescape", newline="") as target:
+            target.write(updated)
+except (OSError, UnicodeError, ValueError) as error:
+    print(f"Configuration Unbound conservée : {error}", file=sys.stderr)
+    sys.exit(1)
+PYTHON
+        then
+            msg_error "Impossible de modifier les serveurs DNS en sécurité."
+            failed=true
+        fi
+    elif [[ "$failed" == "false" && -n "$provider" ]]; then
+        msg_error "Aucune configuration Unbound à modifier."
+        failed=true
+    fi
+
+    if [[ "$failed" == "false" ]]; then
+        for ((i=0; i<file_count; i++)); do
+            cmp -s "${snapshots[i]}" "${candidates[i]}" && continue
+            if [[ -L "${files[i]}" ]] || ! cmp -s "${files[i]}" "${snapshots[i]}"; then
+                msg_error "Configuration modifiée ou liée symboliquement : ${files[i]}"
+                failed=true
+                break
+            fi
+            if ! backup=$(mktemp "${files[i]}.backup.XXXXXX"); then
+                msg_error "Impossible de sauvegarder ${files[i]}"
+                failed=true
+                break
+            fi
+            if ! cp -p "${snapshots[i]}" "$backup"; then
+                msg_error "Échec de la sauvegarde de ${files[i]}"
+                rm -f "$backup"
+                failed=true
+                break
+            fi
+            backups[i]="$backup"
+            changed+=("$i")
+            changed_count=$((changed_count + 1))
+        done
+    fi
+
+    if [[ "$failed" == "false" ]]; then
+        for i in "${changed[@]+"${changed[@]}"}"; do
+            if ! cmp -s "${files[i]}" "${snapshots[i]}" || ! mv "${candidates[i]}" "${files[i]}"; then
+                msg_error "Impossible d'appliquer la configuration ${files[i]}"
+                failed=true
+                break
+            fi
+            applied+=("$i")
+            applied_count=$((applied_count + 1))
+        done
+    fi
+
+    if [[ "$failed" == "false" ]] && (( applied_count > 0 )) && ! unbound-checkconf; then
+        msg_error "Nouvelle configuration Unbound invalide ; restauration en cours."
+        failed=true
+    fi
+    if [[ "$failed" == "false" ]] && ! restart_service_safely unbound 30; then
+        msg_error "Échec du redémarrage d'Unbound."
+        failed=true
+        restart_failed=true
+    fi
+
+    if [[ "$failed" == "true" ]]; then
+        for i in "${applied[@]+"${applied[@]}"}"; do
+            if ! cp -p "${backups[i]}" "${snapshots[i]}" || ! mv "${snapshots[i]}" "${files[i]}"; then
+                msg_error "Échec de restauration : ${files[i]} (sauvegarde : ${backups[i]})"
+                restore_failed=true
+            fi
+        done
+        if [[ "$restart_failed" == "true" ]] && (( applied_count > 0 )) && [[ "$restore_failed" == "false" ]]; then
+            if ! restart_service_safely unbound 30; then
+                msg_error "Échec du redémarrage après restauration de la configuration."
+            fi
+        fi
+    elif (( changed_count > 0 )); then
+        for i in "${changed[@]}"; do
+            msg_ok "Configuration préservée et sauvegardée : ${backups[i]}"
+        done
+    fi
+
+    (( snapshot_count == 0 )) || rm -f "${snapshots[@]}"
+    (( candidate_count == 0 )) || rm -f "${candidates[@]}"
+    [[ "$failed" == "false" ]]
+}
 
 prewarm_unbound_cache() {
     [[ "$DRY_RUN" == "true" ]] && { echo "  [DRY-RUN] Cache pre-warming"; return 0; }
@@ -1162,11 +1642,9 @@ prewarm_unbound_cache() {
     msg_ok "Cache préchauffé: ${warmed}/${#domains[@]} domaines résolus (${failed} échecs)"
 }
 
-# Re-applique tout le tuning sur une installation existante, sans
-# reinstaller les binaires. Utile après changement de RAM/CPU ou mise
-# à jour du script : rejoue sysctl, config Unbound, tmpfs, affinité CPU.
+# Vérifie la configuration existante et initialise les réglages absents.
 retune_stack() {
-    local preserve_unbound_config="${1:-false}"
+    local requested_upstream="${1:-}"
     INTERACTIVE=false
     if ! rc-service unbound status &>/dev/null \
         && [[ ! -f "$UNBOUND_CONF_NEW" ]] \
@@ -1177,35 +1655,19 @@ retune_stack() {
     header_info
     STEP_TOTAL=5; STEP_CURRENT=0
     msg_step "Re-application des optimisations sysctl"
-    apply_sysctl_tuning
-    if [[ "$preserve_unbound_config" == "true" ]]; then
-        msg_step "Vérification de la configuration Unbound conservée"
-        # Le préchauffage utilise NUM_THREADS, normalement calculé par install_unbound.
-        calculate_optimized_settings
-        if [[ "$DRY_RUN" == "true" ]]; then
-            msg_ok "[DRY-RUN] Configuration Unbound conservée"
-        else
-            if ! unbound-checkconf; then
-                msg_error "Configuration Unbound invalide ; mise à jour interrompue."
-                return 1
-            fi
-            if ! restart_service_safely unbound 30; then
-                msg_error "Échec du redémarrage d'Unbound après la mise à jour."
-                return 1
-            fi
-        fi
-    else
-        msg_step "Recalcul et écriture de la configuration Unbound"
-        install_unbound
-    fi
+    apply_sysctl_tuning || return 1
+    msg_step "Vérification de la configuration Unbound conservée"
+    # Le préchauffage utilise NUM_THREADS, normalement calculé par install_unbound.
+    calculate_optimized_settings
+    preserve_unbound_configuration "$requested_upstream" || return 1
     msg_step "Tmpfs cache Unbound"
-    setup_unbound_tmpfs
+    setup_unbound_tmpfs || return 1
     msg_step "Tuning OpenRC & limites système"
-    setup_unbound_openrc_tuning
+    setup_unbound_openrc_tuning || return 1
     msg_step "Préchauffage du cache DNS"
-    prewarm_unbound_cache
+    prewarm_unbound_cache || return 1
     STEP_TOTAL=0; STEP_CURRENT=0
-    msg_ok "Tuning de la stack ré-appliqué avec succès !"
+    msg_ok "Configurations existantes conservées et réglages vérifiés."
 }
 
 
@@ -1217,15 +1679,15 @@ configure_adguard_upstream() {
 
     msg_info "Configuration d'AdGuard Home pour utiliser Unbound..."
 
-    create_backup "$AGH_YAML" || true
-
     if [[ "$DRY_RUN" == "true" ]]; then
         echo "  [DRY-RUN] Mise à jour upstream dans $AGH_YAML"
         return 0
     fi
 
+    create_backup "$AGH_YAML" || return 1
+
     if command -v python3 &>/dev/null; then
-        python3 - <<PYTHON
+        if ! python3 - <<PYTHON
 import yaml, sys
 try:
     with open("$AGH_YAML", 'r') as f:
@@ -1246,21 +1708,28 @@ except Exception as e:
     print(f'ERREUR: {e}', file=sys.stderr)
     sys.exit(1)
 PYTHON
+        then
+            msg_error "Échec de la configuration AdGuard Home."
+            return 1
+        fi
     else
-        safe_sed "$AGH_YAML" "^  - https://dns10.quad9.net/dns-query" "  - 127.0.0.1:${UNBOUND_PORT}" || true
+        msg_error "Python et PyYAML sont nécessaires pour configurer AdGuard Home."
+        return 1
     fi
 
-    restart_service_safely AdGuardHome 30 || true
+    restart_service_safely AdGuardHome 30 || return 1
     msg_ok "AdGuard Home reconfiguré pour utiliser Unbound"
 }
 
 install_adguard_home() {
     local LATEST_VER="${_AGH_VER:-inconnue}"
+    local existing_config=false
+    [[ -f "$AGH_YAML" ]] && existing_config=true
 
     if [[ -x "$AGH_BINARY" ]]; then
         msg_ok "AdGuard Home déjà installé (vérification mise à jour...)"
-        update_adguard_daemon || true
-        configure_adguard_upstream
+        update_adguard_daemon || return 1
+        msg_ok "Configuration AdGuard Home existante conservée"
         return 0
     fi
 
@@ -1303,9 +1772,11 @@ install_adguard_home() {
     rc-service AdGuardHome start &>/dev/null || "$AGH_BINARY" -s start &>/dev/null || true
 
     local local_ip; local_ip=$(get_local_ip)
-    if [[ -f "$AGH_YAML" ]]; then
-        configure_adguard_upstream
+    if [[ -f "$AGH_YAML" && "$existing_config" == "false" ]]; then
+        configure_adguard_upstream || return 1
         msg_ok "AdGuard Home v${LATEST_VER} installé et lié à Unbound"
+    elif [[ -f "$AGH_YAML" ]]; then
+        msg_ok "AdGuard Home v${LATEST_VER} installé ; configuration existante conservée"
     else
         msg_ok "AdGuard Home v${LATEST_VER} démarré (assistant web : http://${local_ip}:3000)"
     fi
@@ -1437,10 +1908,9 @@ uninstall_all() {
 # --- Main Menus ---
 
 select_upstream() {
-    local cf_tag="OFF" q9_tag="OFF" gg_tag="OFF" ag_tag="OFF"
+    local cf_tag="OFF" gg_tag="OFF" ag_tag="OFF"
     case "$SELECTED_UPSTREAM" in
         cloudflare) cf_tag="ON" ;;
-        quad9)      q9_tag="ON" ;;
         google)     gg_tag="ON" ;;
         adguard)    ag_tag="ON" ;;
         *)          cf_tag="ON" ;;
@@ -1451,17 +1921,15 @@ select_upstream() {
         --title " DNS-over-TLS Upstream (Port 853) " \
         --ok-button "Confirm" \
         --cancel-button "Cancel" \
-        --radiolist "Select upstream provider:\n(Space to select, Enter to confirm)" 16 76 4 \
+        --radiolist "Select upstream provider:\n(Space to select, Enter to confirm)" 15 76 3 \
         "1" "  Cloudflare   (1.1.1.1)       Fast & Privacy-First (DoT)" "$cf_tag" \
-        "2" "  Quad9        (9.9.9.9)       Strict DNSSEC & Malware Blocking" "$q9_tag" \
-        "3" "  Google       (8.8.8.8)       Universal & High Availability" "$gg_tag" \
-        "4" "  AdGuard      (94.140.14.14)  Upstream Ad/Tracker Blocking" "$ag_tag") || return 1
+        "2" "  Google       (8.8.8.8)       Universal & High Availability" "$gg_tag" \
+        "3" "  AdGuard      (94.140.14.14)  Upstream Ad/Tracker Blocking" "$ag_tag") || return 1
 
     case "$choice" in
         1) SELECTED_UPSTREAM="cloudflare" ;;
-        2) SELECTED_UPSTREAM="quad9" ;;
-        3) SELECTED_UPSTREAM="google" ;;
-        4) SELECTED_UPSTREAM="adguard" ;;
+        2) SELECTED_UPSTREAM="google" ;;
+        3) SELECTED_UPSTREAM="adguard" ;;
     esac
     log "Upstream selected: ${SELECTED_UPSTREAM}"
 }
@@ -1584,15 +2052,20 @@ update_adguard_daemon() {
 
 _run_full_install() {
     STEP_TOTAL=4; STEP_CURRENT=0
-    select_upstream || return 0
-    _prefetch_adguard &
+    if [[ ! -f "$UNBOUND_CONF" && ! -f "$UNBOUND_CONF_NEW" ]]; then
+        select_upstream || return 0
+    fi
     msg_step "Network optimizations (sysctl)"
-    apply_sysctl_tuning
+    apply_sysctl_tuning || return 1
+    _prefetch_adguard &
     msg_step "Installing & configuring Unbound"
-    install_unbound
+    if ! install_unbound; then
+        wait 2>/dev/null || true
+        return 1
+    fi
     msg_step "Installing AdGuard Home"
     wait 2>/dev/null || true
-    install_adguard_home
+    install_adguard_home || return 1
     msg_step "Finalizing installation"
     local local_ip; local_ip=$(get_local_ip)
     local agh_port="3000"
@@ -1600,10 +2073,10 @@ _run_full_install() {
     STEP_TOTAL=0; STEP_CURRENT=0
     if [[ -f "$AGH_YAML" ]] && grep -q "127.0.0.1:${UNBOUND_PORT}" "$AGH_YAML" 2>/dev/null; then
         whiptail --title " Installation Successful " \
-            --msgbox "All services are active and verified.\n\n  Upstream DNS : ${SELECTED_UPSTREAM}\n  AdGuard Home : http://${local_ip}:${agh_port}\n  Unbound      : port ${UNBOUND_PORT} (DoT)\n\nView logs: ${LOG_FILE}" 14 62
+            --msgbox "All services are active and verified.\n\n  AdGuard Home : http://${local_ip}:${agh_port}\n  Unbound      : port ${UNBOUND_PORT}\n\nExisting DNS settings were preserved.\nView logs: ${LOG_FILE}" 14 62
     else
         whiptail --title " Setup Required " \
-            --msgbox "AdGuard Home and Unbound are installed and running!\n\n1. Open in your browser:\n   http://${local_ip}:3000\n   to complete the initial AdGuard Home setup wizard.\n\n2. Once finished, run Option 1 (Update / Repair) to link AdGuard Home to Unbound (127.0.0.1:${UNBOUND_PORT}).\n\nView logs: ${LOG_FILE}" 17 68
+            --msgbox "AdGuard Home and Unbound are installed and running!\n\n1. Complete the setup wizard at:\n   http://${local_ip}:3000\n\n2. Set the AdGuard Home DNS upstream to\n   127.0.0.1:${UNBOUND_PORT} in DNS settings.\n\nView logs: ${LOG_FILE}" 16 68
     fi
 }
 
@@ -1617,26 +2090,30 @@ menu_install_update() {
             --ok-button "Select" \
             --menu "DNS stack is currently active.\nWhat would you like to do?" 15 68 3 \
             "1" "  Global Update (Script + Unbound + AdGuard + OS + Tuning)" \
-            "2" "  Repair / Reconfigure (Rebuild configurations)" \
-            "3" "  Fresh Reinstall (Overwrite existing setup)") || return 0
+            "2" "  Repair (Preserve existing configurations)" \
+            "3" "  Install / Refresh (Preserve existing configurations)") || return 0
 
         case "$sub_choice" in
             1)
-                update_script
+                update_script || return 1
                 msg_info "Updating Alpine packages..."
-                apk update -q && apk upgrade --no-cache
-                update_unbound_daemon
-                update_adguard_daemon
-                retune_stack true
+                if ! apk update -q || ! apk upgrade --no-cache; then
+                    msg_error "Échec de la mise à jour des paquets Alpine"
+                    return 1
+                fi
+                update_unbound_daemon || return 1
+                update_adguard_daemon || return 1
+                retune_stack || return 1
                 whiptail --title " Update Complete " \
-                    --msgbox "All components (Script, Unbound, AdGuard Home, OS, Tuning) updated successfully.\n\nThe existing Unbound configuration was preserved." 11 70
+                    --msgbox "All components were updated.\n\nCustom settings were preserved; Quad9 forwarders were migrated if present." 11 70
                 ;;
             2)
-                select_upstream || return 0
-                install_unbound
-                configure_adguard_upstream
-                whiptail --title " Reconfiguration Applied " \
-                    --msgbox "Unbound and AdGuard Home have been reconfigured.\n\n  Active Upstream : ${SELECTED_UPSTREAM}\n  Unbound Port    : ${UNBOUND_PORT}" 11 58
+                install_unbound || return 1
+                if [[ -f "$AGH_YAML" ]]; then
+                    restart_service_safely AdGuardHome 30 || return 1
+                fi
+                whiptail --title " Repair Complete " \
+                    --msgbox "Unbound and AdGuard Home configurations were preserved." 9 62
                 ;;
             3)
                 _run_full_install
@@ -1653,26 +2130,23 @@ menu_change_upstream() {
         --title " Upstream DNS Selection (DoT Port 853) " \
         --cancel-button "Back" \
         --ok-button "Apply" \
-        --menu "Select the encrypted DoT upstream provider for Unbound:" 17 76 5 \
+        --menu "Select the encrypted DoT upstream provider for Unbound:" 16 76 4 \
         "1" "  Cloudflare   (1.1.1.1)       Fast & Encrypted (DoT)" \
-        "2" "  Quad9        (9.9.9.9)       Strict DNSSEC & Malware Blocking" \
-        "3" "  Google       (8.8.8.8)       Universal & High Availability" \
-        "4" "  AdGuard      (94.140.14.14)  Upstream Ad/Tracker Blocking" \
-        "5" "  Auto-Select  (Benchmark)    Test & choose lowest latency") || return 0
+        "2" "  Google       (8.8.8.8)       Universal & High Availability" \
+        "3" "  AdGuard      (94.140.14.14)  Upstream Ad/Tracker Blocking" \
+        "4" "  Auto-Select  (Benchmark)    Test & choose lowest latency") || return 0
 
     case "$choice" in
         1) SELECTED_UPSTREAM="cloudflare" ;;
-        2) SELECTED_UPSTREAM="quad9" ;;
-        3) SELECTED_UPSTREAM="google" ;;
-        4) SELECTED_UPSTREAM="adguard" ;;
-        5) auto_benchmark_upstream ;;
+        2) SELECTED_UPSTREAM="google" ;;
+        3) SELECTED_UPSTREAM="adguard" ;;
+        4) auto_benchmark_upstream || return 1 ;;
     esac
 
     msg_info "Applying upstream: ${SELECTED_UPSTREAM}"
-    install_unbound
-    configure_adguard_upstream
+    install_unbound "$SELECTED_UPSTREAM" || return 1
     whiptail --title " Upstream Modified " \
-        --msgbox "Upstream applied successfully: ${SELECTED_UPSTREAM}\n\nUnbound and AdGuard Home updated on port 853." 10 60
+        --msgbox "Upstream applied successfully: ${SELECTED_UPSTREAM}\n\nOther Unbound and AdGuard Home settings were preserved." 10 66
 }
 
 menu_diagnostics() {
@@ -1740,7 +2214,7 @@ menu_maintenance() {
         --cancel-button "Back" \
         --ok-button "Execute" \
         --menu "Administrative and maintenance operations:" 15 72 3 \
-        "1" "  Recalculate Hardware Tuning (After RAM/CPU change)" \
+        "1" "  Verify Tuning (Preserve existing settings)" \
         "2" "  Reset AdGuard Home Web Password" \
         "3" "  Uninstall Entire Stack (Full Clean Removal)") || return 0
 
@@ -1748,7 +2222,7 @@ menu_maintenance() {
         1)
             if retune_stack; then
                 whiptail --title " Tuning Applied " \
-                    --msgbox "Full hardware tuning (sysctl, Unbound, tmpfs, OpenRC limits) recalculated and applied successfully." 10 60
+                    --msgbox "Existing configurations were preserved.\nMissing tuning defaults were initialized." 10 60
             fi
             ;;
         2)
@@ -1784,7 +2258,7 @@ show_menu() {
         [[ "$ub_status"  == "active" ]] && ub_dot="[+]" || ub_dot="[ ]"
         [[ "$agh_status" == "active" ]] && agh_dot="[+]" || agh_dot="[ ]"
 
-        local status_line="${ub_dot} Unbound: ${ub_status}   ${agh_dot} AdGuard: ${agh_status}   > ${SELECTED_UPSTREAM}"
+        local status_line="${ub_dot} Unbound: ${ub_status}   ${agh_dot} AdGuard: ${agh_status}"
         [[ "$DRY_RUN" == "true" ]] && status_line="[DRY-RUN]  ${status_line}"
 
         local label_action="Install / Deploy"
@@ -1818,9 +2292,9 @@ show_help() {
     echo ""
     echo -e "${GN}Options:${CL}"
     echo -e "  ${YW}--install${CL}            Full automated installation (AdGuard Home + Unbound)"
-    echo -e "  ${YW}--repair${CL}             Reconfigure Unbound + AdGuard (without reinstalling)"
-    echo -e "  ${YW}--retune${CL}             Re-apply full hardware tuning on existing install"
-    echo -e "  ${YW}--unbound-only${CL}       Install/reconfigure Unbound only"
+    echo -e "  ${YW}--repair${CL}             Verify services while preserving existing configurations"
+    echo -e "  ${YW}--retune${CL}             Preserve existing tuning and initialize missing defaults"
+    echo -e "  ${YW}--unbound-only${CL}       Install or verify Unbound, preserving its configuration"
     echo -e "  ${YW}--update-unbound${CL}     Upgrade Unbound package via apk (distro version)"
     echo -e "  ${YW}--update-adguard${CL}     Upgrade AdGuard Home binary via built-in updater"
     echo -e "  ${YW}--update${CL}             Update this installer from GitHub"
@@ -1830,7 +2304,7 @@ show_help() {
     echo -e "  ${YW}--benchmark${CL} [n]      Benchmark DNS latency (default: ${DEFAULT_BENCHMARK_QUERIES} queries)"
     echo -e "  ${YW}--benchmark-dnsperf${CL}   High-throughput stress test with dnsperf (10k queries)"
     echo -e "  ${YW}--upstream${CL} <name>    Set upstream provider (${VALID_UPSTREAMS[*]})"
-    echo -e "  ${YW}--auto-upstream${CL}       Benchmark and auto-select lowest latency DoT provider"
+    echo -e "  ${YW}--auto-upstream${CL}       Select DoT provider using DNS/UDP latency on port 53"
     echo -e "  ${YW}--dry-run${CL}            Simulate actions without modifying system"
     echo -e "  ${YW}--allow-proxmox-host${CL} Allow running directly on Proxmox VE host (not recommended)"
     echo -e "  ${YW}--help${CL}               Show this help message"
@@ -1915,10 +2389,12 @@ main() {
                 [[ -n "${2:-}" ]] || { msg_error "--upstream requiert une valeur"; exit 1; }
                 validate_upstream "$2" || exit 1
                 SELECTED_UPSTREAM="$2"
+                UPSTREAM_EXPLICIT=true
                 shift 2
                 ;;
             --auto-upstream)
-                auto_benchmark_upstream
+                auto_benchmark_upstream || return 1
+                UPSTREAM_EXPLICIT=true
                 shift
                 ;;
             --benchmark)
@@ -1964,27 +2440,49 @@ main() {
             header_info
             STEP_TOTAL=4; STEP_CURRENT=0
             msg_step "Benchmark upstream DNS"
-            auto_benchmark_upstream
-            _prefetch_adguard &
+            if [[ "$UPSTREAM_EXPLICIT" == "false" && ! -f "$UNBOUND_CONF" && ! -f "$UNBOUND_CONF_NEW" ]]; then
+                auto_benchmark_upstream || msg_warn "Nouvelle installation : Cloudflare utilisé par défaut."
+            fi
             msg_step "Optimisations sysctl"
-            apply_sysctl_tuning
+            apply_sysctl_tuning || return 1
+            _prefetch_adguard &
             msg_step "Installation Unbound"
-            install_unbound
+            if [[ "$UPSTREAM_EXPLICIT" == "true" ]]; then
+                if ! install_unbound "$SELECTED_UPSTREAM"; then
+                    wait 2>/dev/null || true
+                    return 1
+                fi
+            else
+                if ! install_unbound; then
+                    wait 2>/dev/null || true
+                    return 1
+                fi
+            fi
             msg_step "Installation AdGuard Home"
             wait 2>/dev/null || true
-            install_adguard_home
+            install_adguard_home || return 1
             STEP_TOTAL=0
             msg_ok "Installation terminée !"
             ;;
         --repair|--unbound-only)
             INTERACTIVE=false
             header_info
-            install_unbound
-            configure_adguard_upstream
-            msg_ok "Unbound reconfiguré !"
+            if [[ "$UPSTREAM_EXPLICIT" == "true" ]]; then
+                install_unbound "$SELECTED_UPSTREAM" || return 1
+            else
+                install_unbound || return 1
+            fi
+            if [[ "$command" == "--repair" && -f "$AGH_YAML" ]]; then
+                restart_service_safely AdGuardHome 30 || return 1
+            fi
+            msg_ok "Configuration existante conservée et services vérifiés."
             ;;
         --retune)
-            retune_stack
+            if [[ "$UPSTREAM_EXPLICIT" == "true" ]]; then
+                retune_stack "$SELECTED_UPSTREAM"
+            else
+                retune_stack
+            fi
             ;;
         --health)
             header_info

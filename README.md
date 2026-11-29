@@ -40,10 +40,10 @@ A turnkey solution to deploy an enterprise-grade, privacy-first local DNS stack 
 - 🚀 **One-Liner Deployment** — Fully automated download, configuration, service setup, and verification in under 60 seconds.
 - 🪶 **Ultra-Lightweight Footprint** — Optimized for Alpine Linux; entire stack consumes **< 60 MB RAM** in production.
 - 🧠 **Dynamic Resource Auto-Tuning** — Caches (`rrset`/`msg` 2:1 ratio), socket buffers, worker threads, and rate limits are calculated on-the-fly based on container cgroups.
-- 🔒 **Encrypted DNS-over-TLS (DoT)** — Secure upstream forwarding with strict certificate validation (Cloudflare, Quad9, Google, AdGuard).
+- 🔒 **Encrypted DNS-over-TLS (DoT)** — Secure upstream forwarding with strict certificate validation (Cloudflare, Google, AdGuard).
 - ✅ **Full DNSSEC Validation & Smart Caching** — Out-of-the-box DNSSEC enforcement, aggressive NSEC caching, `serve-expired` resilience, and `prefetch`.
-- ⚡ **Integrated Performance Benchmarks** — Built-in automated latency testing across DoT providers and realistic multi-query stress-testing with `dnsperf`.
-- 🔁 **Idempotent & Safe Operations** — Automatic pre-modification backups, rollback mechanisms, configuration-preserving global updates, and a `--dry-run` simulation mode.
+- ⚡ **Integrated Performance Benchmarks** — DNS/UDP latency testing for supported providers and realistic multi-query stress-testing with `dnsperf`.
+- 🔁 **Idempotent & Safe Operations** — Configuration-preserving updates and repairs, validated DNS changes with backups and rollback, and a `--dry-run` simulation mode.
 - 🖥️ **Interactive TUI + Full CLI** — Intuitive Whiptail interactive menu for human operators and scriptable flags for headless automation.
 - 🩺 **Comprehensive Health Checks & Metrics** — Real-time Unbound cache hit statistics, DNSSEC failure tests, and service supervisor monitors.
 
@@ -76,7 +76,7 @@ flowchart LR
     end
 
     subgraph WAN["Upstream Resolvers"]
-        DoT["🔒 Encrypted DoT (:853)<br/>Cloudflare / Quad9 / Google / AdGuard"]
+        DoT["🔒 Encrypted DoT (:853)<br/>Cloudflare / Google / AdGuard"]
         ROOT["🌐 Root Nameservers"]
     end
 
@@ -156,11 +156,11 @@ Usage: ./install_unbound_interactive.sh [OPTIONS]
 
 Installation & Configuration:
   --install              Full automated installation (AdGuard Home + Unbound)
-  --repair               Recalibrate Unbound & re-apply AdGuard upstream (no reinstall)
-  --unbound-only         Install or reconfigure Unbound only
-  --retune               Re-calculate and apply optimal tuning parameters to existing setup
-  --upstream <provider>  Select DoT upstream: cloudflare | quad9 | google | adguard
-  --auto-upstream        Benchmark all DoT providers and auto-select the lowest latency
+  --repair               Verify services while preserving existing configurations
+  --unbound-only         Install or verify Unbound, preserving its configuration
+  --retune               Preserve existing tuning and initialize missing defaults
+  --upstream <provider>  Select DoT upstream: cloudflare | google | adguard
+  --auto-upstream        Select a DoT provider using DNS/UDP latency on port 53
 
 Monitoring & Performance:
   --health               Run comprehensive health check (DNS, DNSSEC, DoT, services)
@@ -186,10 +186,10 @@ Maintenance & Lifecycle:
 # View live cache hit ratio and query counts
 ./install_unbound_interactive.sh --stats
 
-# Change upstream provider to Quad9 and re-apply settings
-./install_unbound_interactive.sh --upstream quad9 --repair
+# Change the Unbound upstream provider to Google
+./install_unbound_interactive.sh --upstream google --repair
 
-# Re-apply CPU/RAM tuning after resizing LXC resources
+# Verify tuning while preserving existing settings
 ./install_unbound_interactive.sh --retune
 ```
 
@@ -201,11 +201,11 @@ When executed without CLI flags (`./install_unbound_interactive.sh`), a streamli
 
 ```text
 ┌─────────────────────────── AdGuard Home + Unbound ──────────────────────────┐
-│  [+] Unbound: active   [+] AdGuard: active   > Upstream: cloudflare         │
+│  [+] Unbound: active   [+] AdGuard: active                                 │
 ├─────────────────────────────────────────────────────────────────────────────┤
 │                                                                             │
 │  [1]  Install / Update Stack       Fresh deployment or 1-click global update│
-│  [2]  Change Upstream DNS (DoT)    Switch to Cloudflare, Quad9 or Auto-Fast │
+│  [2]  Change Upstream DNS (DoT)    Switch provider or run Auto-Benchmark   │
 │  [3]  Diagnostics & Performance    Health check, DNSSEC test & Cache stats  │
 │  [4]  Maintenance & Utilities      Re-apply tuning, Reset password, Remove  │
 │                                                                             │
@@ -215,17 +215,25 @@ When executed without CLI flags (`./install_unbound_interactive.sh`), a streamli
 ### Streamlined Category Workflows
 
 - **`[1] Install / Update Stack`** — Automatically detects active state: performs initial setup or updates Script + Unbound + Alpine OS + Tuning in a single pass.
-- **`[2] Change Upstream DNS`** — Switch between DoT providers (Cloudflare, Quad9, Google, AdGuard) or run the live **Auto-Benchmark** to select the fastest provider.
+- **`[2] Change Upstream DNS`** — Switch between Cloudflare, Google and AdGuard, or select a provider with **Auto-Benchmark**.
 - **`[3] Diagnostics & Performance`** — Instant unified health checks (DNSSEC validation, ports, services), live Unbound cache stats (`unbound-control`), and `dnsperf` load testing.
-- **`[4] Maintenance & Utilities`** — Recalculate hardware tuning (when modifying LXC RAM/CPU), reset AdGuard admin password, or cleanly uninstall the stack.
+- **`[4] Maintenance & Utilities`** — Verify tuning while preserving existing settings, reset the AdGuard admin password, or uninstall the stack.
 
-> **Configuration safety:** Global Update preserves the existing Unbound configuration and reapplies the other tuning (sysctl, tmpfs, and OpenRC). Explicit `--retune`, repair, upstream changes, and fresh installation regenerate the Unbound configuration and can overwrite manual edits; back it up first.
+### Configuration safety
+
+Global Update, repair, retune, and installation over an existing stack preserve existing AdGuard Home and Unbound settings, as well as existing sysctl, OpenRC, resource-limit and cache-job files. A non-empty `/var/lib/unbound` is not covered by a new tmpfs mount; `/etc/fstab` is backed up before an entry is added.
+
+Quad9 is no longer selectable. These operations remove Quad9 forwarders from supported active Unbound forward zones while retaining other forwarders and settings; Cloudflare is added only when a zone would otherwise have no forwarder. AdGuard Home's existing DNS settings, including any manually configured fallback, are not rewritten.
+
+Changing the upstream explicitly replaces the Unbound root-zone forwarders; Quad9 migration may also update other forward zones as described above. Google and AdGuard selections retain Cloudflare as a fallback. The installer backs up changed Unbound files alongside the originals, checks the configuration with `unbound-checkconf`, and attempts restoration if validation or restart fails. Any restoration failure is reported with the backup location. Relative or external includes and ambiguous zones are refused rather than modified; review those configurations manually.
+
+Auto-Benchmark measures ordinary DNS over UDP port 53, **not** DoT latency on TCP port 853. If every probe fails, it does not change an existing upstream.
 
 ---
 
 ## 🧠 Automatic Resource Tuning
 
-The installer inspects container limits and scales Unbound parameters proportionally:
+For a new installation, the installer inspects container limits and scales Unbound parameters proportionally. Existing custom configurations are not recalculated automatically:
 
 | System Parameter | Optimization Strategy |
 | :--- | :--- |

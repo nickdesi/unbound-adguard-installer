@@ -4,7 +4,7 @@
 
 ## Entrypoints & Structure
 
-- `install_unbound_interactive.sh` (v4.0.1) — main script. Must run as root.
+- `install_unbound_interactive.sh` (v4.0.2) — main script. Must run as root.
   - Sources `lib/common.sh` (required; fail-fast if missing).
   - Sources `lib/health_checks.sh` (optional; degrades gracefully via `HEALTH_CHECKS_AVAILABLE` flag).
 - `setup.sh` — POSIX sh bootstrap that auto-installs bootstrap dependencies via apk, downloads full repo, and invokes the main script.
@@ -26,8 +26,8 @@ sudo ./install_unbound_interactive.sh --uninstall
 sudo ./install_unbound_interactive.sh --dry-run --install   # simulation, no changes
 
 # With upstream override
-sudo ./install_unbound_interactive.sh --upstream quad9 --install
-# Valid upstreams: cloudflare quad9 google adguard
+sudo ./install_unbound_interactive.sh --upstream cloudflare --install
+# Valid upstreams: cloudflare google adguard
 
 # Tests
 ./tests/test_suite.sh                           # all tests
@@ -42,7 +42,7 @@ shellcheck install_unbound_interactive.sh lib/common.sh lib/health_checks.sh tes
 Clients → AdGuard Home (:53, web :3000) → 127.0.0.1:5335 → Unbound (cache + DNSSEC + DoT) → Upstream
 ```
 
-Unbound config: `/etc/unbound/unbound.conf.d/99-adguard-unbound-installer.conf`. Logs: `/var/log/adguard-unbound-installer.log`. Tuning adapts to detected CPU/RAM.
+Unbound config: `/etc/unbound/unbound.conf.d/99-adguard-unbound-installer.conf`. Logs: `/var/log/adguard-unbound-installer.log`. New-install tuning adapts to detected CPU/RAM; existing settings are preserved.
 
 ## Gotchas
 
@@ -51,6 +51,6 @@ Unbound config: `/etc/unbound/unbound.conf.d/99-adguard-unbound-installer.conf`.
 - **Main scripts** use `set -Eeuo pipefail` with `trap cleanup EXIT` and `trap error_handler ERR`. Tests deliberately omit `set -e`.
 - **`rtk` prefix** before shell commands (`rtk git status`) is the local convention — enforced by `.github/copilot-instructions.md` and the `rtk-rewrite.json` hook.
 - **CI** runs `shellcheck` + `bash tests/test_suite.sh` on push/PR to `main` (`.github/workflows/ci.yml`). No build step, no Makefile.
-- **Test `--test` values** map to `test_*` function names via a `case` switch: `validate_ipv4`, `validate_port`, `system_requirements`, `disk_space_check`, `power_of_two`, `power_of_two_edge`, `count_cpuset_cpus`, `performance_profile_boundaries`, `validate_ipv4_edge`, `atomic_write`, `performance_defaults`, `global_update_preserves_unbound_config`, `update_existing_installation`.
+- **Test `--test` values** map to `test_*` function names via a `case` switch; run `./tests/test_suite.sh --help` for the current list.
 - **Commits** follow Conventional Commits (`feat:`, `fix:`, `perf:`, `chore:`, `docs:`, `refactor:`, `test:`).
 - **`docs/` directory** is referenced in `CONTRIBUTING.md` but does not exist in the repo.
