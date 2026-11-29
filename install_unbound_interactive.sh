@@ -1166,6 +1166,7 @@ prewarm_unbound_cache() {
 # reinstaller les binaires. Utile après changement de RAM/CPU ou mise
 # à jour du script : rejoue sysctl, config Unbound, tmpfs, affinité CPU.
 retune_stack() {
+    local preserve_unbound_config="${1:-false}"
     INTERACTIVE=false
     if ! rc-service unbound status &>/dev/null \
         && [[ ! -f "$UNBOUND_CONF_NEW" ]] \
@@ -1177,8 +1178,26 @@ retune_stack() {
     STEP_TOTAL=5; STEP_CURRENT=0
     msg_step "Re-application des optimisations sysctl"
     apply_sysctl_tuning
-    msg_step "Recalcul et écriture de la configuration Unbound"
-    install_unbound
+    if [[ "$preserve_unbound_config" == "true" ]]; then
+        msg_step "Vérification de la configuration Unbound conservée"
+        # Le préchauffage utilise NUM_THREADS, normalement calculé par install_unbound.
+        calculate_optimized_settings
+        if [[ "$DRY_RUN" == "true" ]]; then
+            msg_ok "[DRY-RUN] Configuration Unbound conservée"
+        else
+            if ! unbound-checkconf; then
+                msg_error "Configuration Unbound invalide ; mise à jour interrompue."
+                return 1
+            fi
+            if ! restart_service_safely unbound 30; then
+                msg_error "Échec du redémarrage d'Unbound après la mise à jour."
+                return 1
+            fi
+        fi
+    else
+        msg_step "Recalcul et écriture de la configuration Unbound"
+        install_unbound
+    fi
     msg_step "Tmpfs cache Unbound"
     setup_unbound_tmpfs
     msg_step "Tuning OpenRC & limites système"
@@ -1608,9 +1627,9 @@ menu_install_update() {
                 apk update -q && apk upgrade --no-cache
                 update_unbound_daemon
                 update_adguard_daemon
-                retune_stack
+                retune_stack true
                 whiptail --title " Update Complete " \
-                    --msgbox "All components (Script, Unbound, AdGuard Home, OS, Tuning) updated successfully." 9 66
+                    --msgbox "All components (Script, Unbound, AdGuard Home, OS, Tuning) updated successfully.\n\nThe existing Unbound configuration was preserved." 11 70
                 ;;
             2)
                 select_upstream || return 0

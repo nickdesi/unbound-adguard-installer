@@ -43,7 +43,7 @@ A turnkey solution to deploy an enterprise-grade, privacy-first local DNS stack 
 - 🔒 **Encrypted DNS-over-TLS (DoT)** — Secure upstream forwarding with strict certificate validation (Cloudflare, Quad9, Google, AdGuard).
 - ✅ **Full DNSSEC Validation & Smart Caching** — Out-of-the-box DNSSEC enforcement, aggressive NSEC caching, `serve-expired` resilience, and `prefetch`.
 - ⚡ **Integrated Performance Benchmarks** — Built-in automated latency testing across DoT providers and realistic multi-query stress-testing with `dnsperf`.
-- 🔁 **Idempotent & Safe Operations** — Automatic pre-modification backups, rollback mechanisms, non-destructive `--retune`, and a `--dry-run` simulation mode.
+- 🔁 **Idempotent & Safe Operations** — Automatic pre-modification backups, rollback mechanisms, configuration-preserving global updates, and a `--dry-run` simulation mode.
 - 🖥️ **Interactive TUI + Full CLI** — Intuitive Whiptail interactive menu for human operators and scriptable flags for headless automation.
 - 🩺 **Comprehensive Health Checks & Metrics** — Real-time Unbound cache hit statistics, DNSSEC failure tests, and service supervisor monitors.
 
@@ -218,6 +218,8 @@ When executed without CLI flags (`./install_unbound_interactive.sh`), a streamli
 - **`[2] Change Upstream DNS`** — Switch between DoT providers (Cloudflare, Quad9, Google, AdGuard) or run the live **Auto-Benchmark** to select the fastest provider.
 - **`[3] Diagnostics & Performance`** — Instant unified health checks (DNSSEC validation, ports, services), live Unbound cache stats (`unbound-control`), and `dnsperf` load testing.
 - **`[4] Maintenance & Utilities`** — Recalculate hardware tuning (when modifying LXC RAM/CPU), reset AdGuard admin password, or cleanly uninstall the stack.
+
+> **Configuration safety:** Global Update preserves the existing Unbound configuration and reapplies the other tuning (sysctl, tmpfs, and OpenRC). Explicit `--retune`, repair, upstream changes, and fresh installation regenerate the Unbound configuration and can overwrite manual edits; back it up first.
 
 ---
 

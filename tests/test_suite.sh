@@ -455,6 +455,155 @@ test_validate_ipv4_edge() {
     fi
 }
 
+test_global_update_preserves_unbound_config() {
+    echo ""
+    echo "=== Testing Global Update Configuration Preservation ==="
+
+    local failures_before="$TESTS_FAILED"
+    local test_dir script expected_operations
+    script="${SCRIPT_DIR_TEST}/../install_unbound_interactive.sh"
+    if ! test_dir=$(mktemp -d /tmp/agh-update-test.XXXXXX); then
+        fail "Unable to create test directory"
+        return 1
+    fi
+
+    cat > "${test_dir}/unbound.conf" <<'EOF'
+server:
+    cache-min-ttl: 300
+    qname-minimisation: yes
+    do-ip6: no
+    serve-expired-ttl: 172800
+    # Custom configuration must be retained.
+forward-zone:
+    name: "."
+    forward-tls-upstream: yes
+    forward-addr: 1.1.1.1@853#cloudflare-dns.com
+    forward-addr: 1.0.0.1@853#cloudflare-dns.com
+EOF
+    cp "${test_dir}/unbound.conf" "${test_dir}/before.conf"
+
+    if bash -c '
+        source "$1"
+        trap - EXIT ERR
+        test_dir="$2"
+        whiptail_safe() { printf "1\n"; }
+        whiptail() { :; }
+        rc-service() { :; }
+        header_info() { :; }
+        msg_info() { :; }
+        msg_step() { :; }
+        msg_ok() { :; }
+        msg_error() { :; }
+        update_script() { echo "script" >> "${test_dir}/operations"; }
+        apk() { echo "apk $*" >> "${test_dir}/operations"; }
+        update_unbound_daemon() { echo "unbound" >> "${test_dir}/operations"; }
+        update_adguard_daemon() { echo "adguard" >> "${test_dir}/operations"; }
+        get_system_resources() { CPU_CORES=4; RAM_MB=2048; }
+        apply_sysctl_tuning() {
+            [[ "${test_sysctl_fails:-false}" == "false" ]] || return 1
+            echo "sysctl" >> "${test_dir}/operations"
+        }
+        install_unbound() {
+            calculate_optimized_settings
+            [[ "$DRY_RUN" == "true" ]] || echo "regenerated" > "${test_dir}/unbound.conf"
+        }
+        unbound-checkconf() { [[ "${test_invalid:-false}" == "false" ]]; }
+        restart_service_safely() { [[ "${test_restart_fails:-false}" == "false" ]]; }
+        setup_unbound_tmpfs() { echo "tmpfs" >> "${test_dir}/operations"; }
+        setup_unbound_openrc_tuning() { echo "openrc" >> "${test_dir}/operations"; }
+        prewarm_unbound_cache() {
+            echo "${NUM_THREADS:-missing}" > "${test_dir}/prewarm-threads"
+            echo "prewarm" >> "${test_dir}/operations"
+        }
+
+        menu_install_update active active
+        cp "${test_dir}/unbound.conf" "${test_dir}/after-update.conf"
+        cp "${test_dir}/operations" "${test_dir}/after-update.operations"
+        cp "${test_dir}/prewarm-threads" "${test_dir}/after-update.threads"
+        retune_stack
+
+        set +e
+        test_invalid=true
+        ( set -e; menu_install_update active active )
+        invalid_status=$?
+        if [[ "$invalid_status" -eq 0 ]]; then
+            echo "accepted" > "${test_dir}/invalid-result"
+        else
+            echo "rejected" > "${test_dir}/invalid-result"
+        fi
+
+        test_invalid=false
+        test_restart_fails=true
+        ( set -e; menu_install_update active active )
+        restart_status=$?
+        if [[ "$restart_status" -eq 0 ]]; then
+            echo "accepted" > "${test_dir}/restart-result"
+        else
+            echo "rejected" > "${test_dir}/restart-result"
+        fi
+
+        test_restart_fails=false
+        test_sysctl_fails=true
+        ( set -e; menu_install_update active active )
+        tuning_status=$?
+        if [[ "$tuning_status" -eq 0 ]]; then
+            echo "accepted" > "${test_dir}/tuning-result"
+        else
+            echo "rejected" > "${test_dir}/tuning-result"
+        fi
+        set -e
+
+        test_sysctl_fails=false
+        DRY_RUN=true
+        test_invalid=true
+        test_restart_fails=true
+        if retune_stack true; then
+            echo "completed" > "${test_dir}/dry-run-result"
+        else
+            echo "rejected" > "${test_dir}/dry-run-result"
+        fi
+    ' _ "$script" "$test_dir" > "${test_dir}/output" 2>&1; then
+        if cmp -s "${test_dir}/before.conf" "${test_dir}/after-update.conf"; then
+            pass "Global update preserves the entire custom Unbound configuration"
+        else
+            fail "Global update overwrote the custom Unbound configuration"
+        fi
+
+        expected_operations=$(printf '%s\n' \
+            "script" "apk update -q" "apk upgrade --no-cache" "unbound" "adguard" \
+            "sysctl" "tmpfs" "openrc" "prewarm")
+        assert_equals "$expected_operations" "$(< "${test_dir}/after-update.operations")" \
+            "Global update retains software updates and other tuning"
+        if [[ "$(< "${test_dir}/after-update.threads")" =~ ^[1-9][0-9]*$ ]]; then
+            pass "Global update initializes the thread count used for cache prewarming"
+        else
+            fail "Global update did not initialize the cache prewarming thread count"
+        fi
+        assert_equals "regenerated" "$(< "${test_dir}/unbound.conf")" \
+            "Explicit retune still regenerates the Unbound configuration"
+        assert_equals "rejected" "$(< "${test_dir}/invalid-result")" \
+            "Global update rejects invalid Unbound configuration"
+        assert_equals "rejected" "$(< "${test_dir}/restart-result")" \
+            "Global update reports Unbound restart failure"
+        assert_equals "rejected" "$(< "${test_dir}/tuning-result")" \
+            "Global update reports tuning failure"
+        assert_equals "completed" "$(< "${test_dir}/dry-run-result")" \
+            "Preserving configuration in dry-run does not validate or restart"
+    else
+        fail "Global update test could not complete"
+        cat "${test_dir}/output"
+    fi
+
+    rm -f "${test_dir}/unbound.conf" "${test_dir}/before.conf" \
+        "${test_dir}/after-update.conf" "${test_dir}/operations" \
+        "${test_dir}/after-update.operations" "${test_dir}/prewarm-threads" \
+        "${test_dir}/after-update.threads" "${test_dir}/invalid-result" \
+        "${test_dir}/restart-result" "${test_dir}/tuning-result" \
+        "${test_dir}/dry-run-result" "${test_dir}/output"
+    rmdir "$test_dir"
+    (( TESTS_FAILED == failures_before ))
+}
+
 # ==========================================================================
 # MAIN TEST RUNNER
 # ==========================================================================
@@ -475,6 +624,7 @@ run_all_tests() {
     test_count_cpuset_cpus
     test_performance_profile_boundaries
     test_validate_ipv4_edge
+    test_global_update_preserves_unbound_config
 
     echo ""
     echo "╔════════════════════════════════════════════════════════╗"
@@ -520,6 +670,7 @@ Tests Available:
     - validate_ipv4_edge
     - atomic_write
     - performance_defaults
+    - global_update_preserves_unbound_config
     - all (default)
 
 Examples:
@@ -567,6 +718,7 @@ if [[ -n "$SPECIFIC_TEST" ]]; then
         validate_ipv4_edge) test_validate_ipv4_edge ;;
         atomic_write) test_atomic_write ;;
         performance_defaults) test_performance_defaults ;;
+        global_update_preserves_unbound_config) test_global_update_preserves_unbound_config ;;
         *)
             echo "Unknown test: $SPECIFIC_TEST"
             show_usage
